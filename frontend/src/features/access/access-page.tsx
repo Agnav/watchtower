@@ -97,8 +97,15 @@ export function AccessPage() {
     event.preventDefault()
     if (!tenantKeyInput.trim()) return
     setActionError(null)
-    await connectTenant(tenantKeyInput)
-    setTenantKeyInput('')
+    try {
+      await apiRequest<ApiKeyMetadata[]>('/v1/api-keys', {}, tenantKeyInput.trim())
+      await connectTenant(tenantKeyInput)
+      setTenantKeyInput('')
+      setOneTimeKey(null)
+      setCopyComplete(false)
+    } catch (error) {
+      setActionError(error)
+    }
   }
 
   async function handleDisconnect() {

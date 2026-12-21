@@ -141,6 +141,7 @@ export function ToolsPage({ navigate }: { navigate: (page: ConsolePage) => void 
 
     try {
       await createMutation.mutateAsync(body)
+      createMutation.reset()
       setName('')
       setDescription('')
       setUrl('')

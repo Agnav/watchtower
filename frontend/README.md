@@ -1,32 +1,49 @@
-# React + TypeScript + Vite
+# Watchtower frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+The M1 operator console is a React + TypeScript app using TanStack Query,
+Zustand, shadcn/ui, and Tailwind CSS.
 
-Currently, two official plugins are available:
+## Run locally
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+1. Start the Watchtower API stack from the repository root:
 
-## React Compiler
+   ```sh
+   docker compose up --build -d
+   ```
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+2. Use Node.js 20.19+ and npm to start the console:
 
-## Expanding the Oxlint configuration
+   ```sh
+   cd frontend
+   npm install
+   npm run dev
+   ```
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+Open the Vite URL (normally `http://localhost:5173`). Vite proxies `/v1`,
+`/healthz`, and `/readyz` to `http://localhost:8000`; the API does not need CORS
+changes.
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+The local API Compose configuration uses `local-admin-token` as its demo admin
+token. Do not use that default outside the local demo.
+
+## Workflows and M1 limits
+
+- Provision a tenant, connect with a tenant API key, and issue/list/revoke keys.
+- Register, list, and delete tenant tools. The local mock-ticket example uses
+  `http://mock-tools:8081/tools/create_ticket` from the API/worker network.
+- Submit text, JSON, or messages input and poll a run until it succeeds or
+  fails. Tool permission is opt-in per run.
+- See API liveness and dependency readiness independently.
+
+M1 has no run-list or step-trace API, so the console follows the run currently
+submitted in the tab rather than showing durable run history. The Fake provider
+does not invoke tools by itself. API keys and tool bearer secrets are kept in
+memory and are cleared on disconnect or page reload; tenant keys must be entered
+again after a reload.
+
+## Checks
+
+```sh
+npm run lint
+npm run build
 ```
-
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.

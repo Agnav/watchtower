@@ -3,7 +3,6 @@ import {
   Activity,
   ArrowUpRight,
   Boxes,
-  CircleHelp,
   KeyRound,
   Orbit,
   Play,
@@ -121,7 +120,7 @@ export function AppShell({
           {children(page, setPage)}
         </main>
 
-        <footer className="mx-auto flex max-w-[1440px] items-center justify-between border-t border-slate-200 px-4 py-5 text-xs text-slate-500 sm:px-8 lg:px-10">
+        <footer className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-5 text-xs text-slate-500 sm:px-8 lg:px-10">
           <span>Watchtower · M1 local console</span>
           <span className="flex items-center gap-1.5">
             <Settings2 aria-hidden="true" className="size-3.5" />
@@ -133,9 +132,8 @@ export function AppShell({
             rel="noreferrer"
             target="_blank"
           >
-            API reference <ArrowUpRight aria-hidden="true" className="size-3.5" />
+            Project repository <ArrowUpRight aria-hidden="true" className="size-3.5" />
           </a>
-          <CircleHelp aria-hidden="true" className="size-4 sm:hidden" />
         </footer>
       </div>
     </div>

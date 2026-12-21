@@ -97,10 +97,23 @@ and active run result sit side by side on wide screens and stack on narrow ones.
 5. Run lint, typecheck, production build, and browser smoke checks against the
    local Compose API when available; document evidence and commit final polish.
 
-## Open implementation choices
+## Implementation choices made
 
-- Use existing shadcn/ui components if a shadcn setup can be generated
-  consistently; otherwise add a small set of local shadcn-style primitives
-  rather than adopting an unrelated component framework.
-- Select package versions compatible with the installed Node/npm environment
-  and pin them in the frontend lockfile.
+- Initialized shadcn/ui with the Base UI preset and kept only the primitives
+  used by the console. The shadcn CLI is not a runtime dependency.
+- Used the available Node 24/npm toolchain and pinned the frontend dependency
+  graph with `package-lock.json`.
+
+## Verification evidence
+
+- `cd frontend && npm run build`: passed (TypeScript check and Vite production
+  build).
+- `cd frontend && npm run lint`: passed with no warnings.
+- `uv run ruff check .` and `uv run pytest -q`: passed; 27 tests passed with
+  three existing Testcontainers deprecation warnings.
+- `docker compose config --quiet`: passed.
+- Vite proxy checks to the existing Compose API returned HTTP 200 for
+  `/healthz` and `/readyz`.
+- Headless Chrome visual checks rendered desktop and mobile layouts. Interactive
+  Chrome smoke checks completed tenant creation and one-time key connection,
+  API-key issue/revoke, mock tool registration, and a run reaching `succeeded`.

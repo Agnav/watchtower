@@ -87,6 +87,7 @@ function ResultValue({ value }: { value: unknown }) {
 
 export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }) {
   const tenantApiKey = useConnectionStore((state) => state.tenantApiKey)
+  const connectionId = useConnectionStore((state) => state.connectionId)
   const [inputMode, setInputMode] = useState<InputMode>('text')
   const [textInput, setTextInput] = useState('')
   const [structuredInput, setStructuredInput] = useState(defaultMessages)
@@ -98,11 +99,11 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
   const [keySource, setKeySource] = useState<'platform' | 'tenant'>('platform')
   const [idempotencyKey, setIdempotencyKey] = useState('')
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
-  const [activeRunOwnerKey, setActiveRunOwnerKey] = useState<string | null>(null)
+  const [activeRunConnectionId, setActiveRunConnectionId] = useState<string | null>(null)
   const [inputError, setInputError] = useState<string | null>(null)
-  const visibleRunId = activeRunOwnerKey === tenantApiKey ? activeRunId : null
+  const visibleRunId = activeRunConnectionId === connectionId ? activeRunId : null
   const toolsForCurrentTenant =
-    selectedToolsOwnerKey === tenantApiKey ? selectedTools : []
+    selectedToolsOwnerKey === connectionId ? selectedTools : []
 
   const toolsQuery = useQuery({
     queryKey: ['tenant', 'tools'],
@@ -142,7 +143,7 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
 
   function toggleTool(name: string) {
     const currentTools = toolsForCurrentTenant
-    setSelectedToolsOwnerKey(tenantApiKey)
+    setSelectedToolsOwnerKey(connectionId)
     setSelectedTools(
       currentTools.includes(name)
         ? currentTools.filter((toolName) => toolName !== name)
@@ -219,7 +220,7 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
       const accepted = await submitMutation.mutateAsync(body)
       submitMutation.reset()
       setActiveRunId(accepted.run_id)
-      setActiveRunOwnerKey(tenantApiKey)
+      setActiveRunConnectionId(connectionId)
     } catch {
       // The mutation's error is rendered inline, and the user's form remains intact.
     }
@@ -235,10 +236,12 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
             Submit model input, allow tenant tools, then follow the durable run to its final result.
           </p>
         </div>
-        <span className="flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600">
-          <Clock3 aria-hidden="true" className="size-3.5" />
-          Runs are polled every 1.5 seconds
-        </span>
+        {visibleRunId && (
+          <span className="flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600">
+            <Clock3 aria-hidden="true" className="size-3.5" />
+            Run status refreshes every 1.5 seconds
+          </span>
+        )}
       </div>
 
       {!tenantApiKey ? (
@@ -319,6 +322,10 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
 
                 <fieldset className="space-y-2">
                   <legend className="text-sm font-medium text-slate-900">Allowed tools</legend>
+                  <p className="text-xs leading-relaxed text-slate-500">
+                    Tool calls execute in order. The M1 Fake provider returns scripted text and
+                    does not invoke tools from this console by itself.
+                  </p>
                   {toolsQuery.isPending ? (
                     <p className="text-xs text-slate-500">Loading tenant tools…</p>
                   ) : toolsQuery.isError ? (
@@ -449,7 +456,7 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
               <div>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <CircleDashed aria-hidden="true" className="size-4 text-blue-700" />
-                  Active run
+                  Run status
                 </CardTitle>
                 <CardDescription className="mt-1">
                   Polling the durable status endpoint.
