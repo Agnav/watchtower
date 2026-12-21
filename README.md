@@ -83,6 +83,22 @@ token with `WATCHTOWER_MASTER_KEY` and never returns it from the API.
 Production tool URLs must use HTTPS. The only local HTTP exception is the
 exact Compose mock service URL above; redirects are not followed.
 
+## Use the operator console
+
+Start the API stack as above, then run the React console from a second terminal:
+
+```sh
+cd frontend
+npm install
+npm run dev
+```
+
+Open the Vite URL printed by npm (normally `http://localhost:5173`). It proxies
+the API routes to `localhost:8000`, so no API CORS configuration is needed.
+See [frontend/README.md](frontend/README.md) for supported workflows and M1
+limitations. Admin and tenant credentials stay in browser memory and must be
+entered again after a reload.
+
 ## Verify
 
 ```sh
