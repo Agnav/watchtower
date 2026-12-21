@@ -2,7 +2,6 @@ import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
-  CircleAlert,
   Copy,
   KeyRound,
   Link2,
@@ -13,10 +12,11 @@ import {
 } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
+import { ApiErrorNotice } from '@/components/api-error-notice'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { apiRequest, ApiError, type ApiErrorDetail } from '@/lib/api/client'
+import { apiRequest } from '@/lib/api/client'
 import { useConnectionStore } from '@/stores/connection-store'
 import { connectTenant, disconnectTenant } from './connection'
 
@@ -41,32 +41,6 @@ type ApiKeyCreated = {
 }
 
 type OneTimeKey = { label: string; value: string }
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : 'The request could not be completed.'
-}
-
-function ErrorNotice({ error }: { error: unknown }) {
-  if (!error) return null
-  const details = error instanceof ApiError ? error.details : undefined
-  return (
-    <div
-      className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm text-rose-900"
-      role="alert"
-    >
-      <p className="flex items-start gap-2">
-        <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-        {errorMessage(error)}
-      </p>
-      {details?.map((detail: ApiErrorDetail, index) => (
-        <p className="mt-1 pl-6 text-xs" key={`${detail.field ?? 'request'}-${index}`}>
-          {detail.field ? `${detail.field}: ` : ''}
-          {detail.message}
-        </p>
-      ))}
-    </div>
-  )
-}
 
 async function copyText(value: string) {
   await navigator.clipboard.writeText(value)
@@ -204,7 +178,7 @@ export function AccessPage() {
 
       {actionError ? (
         <div className="mt-5">
-          <ErrorNotice error={actionError} />
+          <ApiErrorNotice error={actionError} />
         </div>
       ) : null}
 
@@ -373,7 +347,7 @@ export function AccessPage() {
             {tenantApiKey && keysQuery.isPending && (
               <p className="py-6 text-sm text-slate-500">Loading tenant keys…</p>
             )}
-            {tenantApiKey && keysQuery.isError && <ErrorNotice error={keysQuery.error} />}
+            {tenantApiKey && keysQuery.isError && <ApiErrorNotice error={keysQuery.error} />}
             {tenantApiKey && keysQuery.data && (
               <ul className="divide-y divide-slate-200">
                 {keysQuery.data.length === 0 && (

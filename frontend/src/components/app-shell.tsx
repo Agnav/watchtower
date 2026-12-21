@@ -21,7 +21,11 @@ const navigation: Array<{ id: ConsolePage; label: string; icon: typeof Play }> =
   { id: 'access', label: 'Access', icon: KeyRound },
 ]
 
-export function AppShell({ children }: { children: (page: ConsolePage) => ReactNode }) {
+export function AppShell({
+  children,
+}: {
+  children: (page: ConsolePage, navigate: (nextPage: ConsolePage) => void) => ReactNode
+}) {
   const [page, setPage] = useState<ConsolePage>('runs')
   const tenantApiKey = useConnectionStore((state) => state.tenantApiKey)
 
@@ -113,7 +117,9 @@ export function AppShell({ children }: { children: (page: ConsolePage) => ReactN
           </nav>
         </header>
 
-        <main className="mx-auto max-w-[1440px] px-4 py-8 sm:px-8 lg:px-10">{children(page)}</main>
+        <main className="mx-auto max-w-[1440px] px-4 py-8 sm:px-8 lg:px-10">
+          {children(page, setPage)}
+        </main>
 
         <footer className="mx-auto flex max-w-[1440px] items-center justify-between border-t border-slate-200 px-4 py-5 text-xs text-slate-500 sm:px-8 lg:px-10">
           <span>Watchtower · M1 local console</span>

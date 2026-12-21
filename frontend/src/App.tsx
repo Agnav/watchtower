@@ -1,6 +1,7 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import { AppShell, type ConsolePage } from '@/components/app-shell'
 import { AccessPage } from '@/features/access/access-page'
+import { ToolsPage } from '@/features/tools/tools-page'
 import { queryClient } from '@/lib/query-client'
 
 function PagePlaceholder({ page }: { page: ConsolePage }) {
@@ -27,7 +28,15 @@ function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <AppShell>
-        {(page) => (page === 'access' ? <AccessPage /> : <PagePlaceholder page={page} />)}
+        {(page, navigate) =>
+          page === 'access' ? (
+            <AccessPage />
+          ) : page === 'tools' ? (
+            <ToolsPage navigate={navigate} />
+          ) : (
+            <PagePlaceholder page={page} />
+          )
+        }
       </AppShell>
     </QueryClientProvider>
   )
