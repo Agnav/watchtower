@@ -129,6 +129,22 @@ def test_peer_policy_blocks_private_addresses_except_local_mock():
     assert not peer_is_allowed("mock-tools", 8081, ("169.254.1.2", 8081), local_demo=True)
     assert peer_is_allowed("mock-tools", 8081, ("172.20.0.4", 8081), local_demo=True)
     assert peer_is_allowed("tools.example.test", 443, ("93.184.216.34", 443), local_demo=False)
+    assert not peer_is_allowed("tools.example.test", 443, ("::1", 443, 0, 0), local_demo=True)
+    assert not peer_is_allowed("tools.example.test", 443, ("fc00::1", 443, 0, 0), local_demo=True)
+    assert not peer_is_allowed("tools.example.test", 443, ("fe80::1", 443, 0, 0), local_demo=True)
+    assert not peer_is_allowed(
+        "tools.example.test",
+        443,
+        ("::ffff:169.254.169.254", 443, 0, 0),
+        local_demo=True,
+    )
+    assert peer_is_allowed(
+        "tools.example.test",
+        443,
+        ("2606:4700:4700::1111", 443, 0, 0),
+        local_demo=False,
+    )
+    assert not peer_is_allowed("mock-tools", 8081, ("::1", 8081, 0, 0), local_demo=True)
 
 
 class FakeStream:

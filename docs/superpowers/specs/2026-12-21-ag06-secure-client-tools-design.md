@@ -82,14 +82,15 @@ HTTP exception.
   `WATCHTOWER_LOCAL_DEMO=true`; only this exact service destination may use a
   private peer IP. Never follow redirects, including for the exception.
 - Add a small Compose mock-tools FastAPI service with an idempotent
-  `create_ticket` endpoint and a lookup endpoint. Keep its state local to the
+  `create_ticket` endpoint and a health endpoint. Keep its state local to the
   process for the M1 demo; use the request idempotency header to return an
   existing ticket on duplicate operations.
 - Add Alembic migration and tests for tenant isolation, secret encryption and
   non-disclosure, schema rejection, timeout/redirect behavior, response
   truncation, idempotency headers, and SSRF policy including IPv4 and IPv6.
-- AG-07 will use the persisted tool registration in the executor and test a
-  worker crash after the mock side effect but before step persistence.
+- AG-07 uses the persisted tool registration in the executor. Its integration
+  test injects a failure after the mock side effect but before step
+  persistence, then proves recovery creates one ticket and finishes the run.
 
 ## Builder choices
 
