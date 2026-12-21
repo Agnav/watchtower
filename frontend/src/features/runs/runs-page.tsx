@@ -80,6 +80,7 @@ type RunRequest = {
   model_policy?: Record<string, string | number>
   limits?: Record<string, number>
   key_source?: 'platform' | 'tenant'
+  webhook_url?: string
 }
 
 const defaultMessages = JSON.stringify(
@@ -134,6 +135,7 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
   const [keySource, setKeySource] = useState<'platform' | 'tenant'>('platform')
   const [selectedAgent, setSelectedAgent] = useState('__adhoc__')
   const [idempotencyKey, setIdempotencyKey] = useState('')
+  const [webhookUrl, setWebhookUrl] = useState('')
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [activeRunConnectionId, setActiveRunConnectionId] = useState<string | null>(null)
   const [inputError, setInputError] = useState<string | null>(null)
@@ -243,7 +245,11 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
         setInputError('Enter a prompt before submitting.')
         return null
       }
-      return { agent: selectedAgent, input: textInput }
+      return {
+        agent: selectedAgent,
+        input: textInput,
+        ...(webhookUrl.trim() ? { webhook_url: webhookUrl.trim() } : {}),
+      }
     }
 
     let input: unknown
@@ -300,6 +306,7 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
       model_policy: { model: model.trim() || 'fake', max_output_tokens: outputTokens },
       limits: { max_duration_s: duration },
       key_source: keySource,
+      ...(webhookUrl.trim() ? { webhook_url: webhookUrl.trim() } : {}),
     }
   }
 
@@ -558,6 +565,23 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
                   />
                   <p className="text-xs text-slate-500">
                     Reusing this key with the same request returns the existing run.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="run-webhook-url">Callback URL (optional)</Label>
+                  <Input
+                    autoComplete="url"
+                    id="run-webhook-url"
+                    maxLength={2048}
+                    onChange={(event) => setWebhookUrl(event.target.value)}
+                    placeholder="https://your-service.example/webhooks/watchtower"
+                    type="url"
+                    value={webhookUrl}
+                  />
+                  <p className="text-xs text-slate-500">
+                    Sends a signed event when the run ends. Configure a webhook secret in Tenant
+                    access first.
                   </p>
                 </div>
 

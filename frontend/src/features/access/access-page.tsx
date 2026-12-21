@@ -6,6 +6,7 @@ import {
   KeyRound,
   Link2,
   Plus,
+  RotateCw,
   ShieldCheck,
   Unplug,
   UserRoundPlus,
@@ -48,6 +49,12 @@ type ProviderCredential = {
 }
 
 type OneTimeKey = { label: string; value: string }
+type WebhookSecretMetadata = {
+  configured: boolean
+  key_last4: string | null
+  updated_at: string | null
+}
+type WebhookSecretCreated = WebhookSecretMetadata & { secret: string }
 
 async function copyText(value: string) {
   await navigator.clipboard.writeText(value)
@@ -64,6 +71,8 @@ export function AccessPage() {
   const [providerKeySaving, setProviderKeySaving] = useState(false)
   const [providerKeyError, setProviderKeyError] = useState<unknown>(null)
   const [oneTimeKey, setOneTimeKey] = useState<OneTimeKey | null>(null)
+  const [oneTimeWebhookSecret, setOneTimeWebhookSecret] = useState<string | null>(null)
+  const [webhookSecretCopyComplete, setWebhookSecretCopyComplete] = useState(false)
   const [copyComplete, setCopyComplete] = useState(false)
   const [actionError, setActionError] = useState<unknown>(null)
 
@@ -79,6 +88,16 @@ export function AccessPage() {
     queryFn: ({ signal }) =>
       apiRequest<ProviderCredential[]>(
         '/v1/provider-credentials',
+        { signal },
+        tenantApiKey ?? undefined,
+      ),
+    enabled: tenantApiKey !== null,
+  })
+  const webhookSecretQuery = useQuery({
+    queryKey: ['tenant', 'webhook-secret'],
+    queryFn: ({ signal }) =>
+      apiRequest<WebhookSecretMetadata>(
+        '/v1/webhook-secret',
         { signal },
         tenantApiKey ?? undefined,
       ),
@@ -114,6 +133,19 @@ export function AccessPage() {
         tenantApiKey ?? undefined,
       ),
   })
+  const rotateWebhookSecretMutation = useMutation({
+    mutationFn: () =>
+      apiRequest<WebhookSecretCreated>(
+        '/v1/webhook-secret',
+        { method: 'POST' },
+        tenantApiKey ?? undefined,
+      ),
+    onSuccess: (created) => {
+      setOneTimeWebhookSecret(created.secret)
+      setWebhookSecretCopyComplete(false)
+      void queryClient.invalidateQueries({ queryKey: ['tenant', 'webhook-secret'] })
+    },
+  })
 
   async function handleConnect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -124,6 +156,7 @@ export function AccessPage() {
       await connectTenant(tenantKeyInput)
       setTenantKeyInput('')
       setOneTimeKey(null)
+      setOneTimeWebhookSecret(null)
       setCopyComplete(false)
     } catch (error) {
       setActionError(error)
@@ -133,6 +166,7 @@ export function AccessPage() {
   async function handleDisconnect() {
     await disconnectTenant()
     setOneTimeKey(null)
+    setOneTimeWebhookSecret(null)
     setProviderKey('')
     setProviderKeyError(null)
   }
@@ -227,6 +261,35 @@ export function AccessPage() {
       setCopyComplete(true)
     } catch {
       setActionError(new Error('Clipboard access is unavailable. Select and copy the key manually.'))
+    }
+  }
+
+  async function handleRotateWebhookSecret() {
+    if (
+      webhookSecretQuery.data?.configured &&
+      !window.confirm(
+        'Rotate the webhook signing secret? New terminal events will use the new secret.',
+      )
+    ) {
+      return
+    }
+    setActionError(null)
+    try {
+      await rotateWebhookSecretMutation.mutateAsync()
+    } catch (error) {
+      setActionError(error)
+    }
+  }
+
+  async function handleCopyWebhookSecret() {
+    if (!oneTimeWebhookSecret) return
+    try {
+      await copyText(oneTimeWebhookSecret)
+      setWebhookSecretCopyComplete(true)
+    } catch {
+      setActionError(
+        new Error('Clipboard access is unavailable. Select and copy the secret manually.'),
+      )
     }
   }
 
@@ -536,6 +599,84 @@ export function AccessPage() {
                   </li>
                 ))}
               </ul>
+            )}
+          </CardContent>
+        </Card>
+      )}
+      {tenantApiKey && (
+        <Card className="mt-5">
+          <CardHeader className="flex-row items-start justify-between gap-3">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShieldCheck aria-hidden="true" className="size-4 text-blue-700" />
+                Webhook signing secret
+              </CardTitle>
+              <CardDescription className="mt-1">
+                Sign terminal-run callbacks. The secret is shown only when created or rotated.
+              </CardDescription>
+            </div>
+            <Button
+              disabled={rotateWebhookSecretMutation.isPending || webhookSecretQuery.isPending}
+              onClick={() => void handleRotateWebhookSecret()}
+              size="sm"
+              variant="outline"
+            >
+              <RotateCw aria-hidden="true" />
+              {rotateWebhookSecretMutation.isPending
+                ? 'Working…'
+                : webhookSecretQuery.data?.configured
+                  ? 'Rotate secret'
+                  : 'Create secret'}
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {webhookSecretQuery.isError ? (
+              <ApiErrorNotice error={webhookSecretQuery.error} />
+            ) : webhookSecretQuery.isPending ? (
+              <p className="text-sm text-slate-500">Loading webhook secret status…</p>
+            ) : webhookSecretQuery.data?.configured ? (
+              <p className="text-sm text-slate-700">
+                Active secret ending in{' '}
+                <span className="font-mono font-medium">{webhookSecretQuery.data.key_last4}</span>
+                {webhookSecretQuery.data.updated_at
+                  ? ` · rotated ${new Date(webhookSecretQuery.data.updated_at).toLocaleString()}`
+                  : ''}
+              </p>
+            ) : (
+              <p className="text-sm text-slate-600">
+                Create a secret before submitting a run with a callback URL.
+              </p>
+            )}
+            {oneTimeWebhookSecret && (
+              <div className="rounded-lg border border-blue-200 bg-blue-50 p-4">
+                <p className="text-sm font-medium text-blue-950">Save this secret now</p>
+                <p className="mt-2 break-all rounded-md border border-blue-200 bg-white p-2 font-mono text-xs text-slate-800">
+                  {oneTimeWebhookSecret}
+                </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button onClick={() => void handleCopyWebhookSecret()} size="sm">
+                    {webhookSecretCopyComplete ? (
+                      <Check aria-hidden="true" />
+                    ) : (
+                      <Copy aria-hidden="true" />
+                    )}
+                    {webhookSecretCopyComplete ? 'Copied' : 'Copy secret'}
+                  </Button>
+                  <Button
+                    onClick={() => {
+                      setOneTimeWebhookSecret(null)
+                      setWebhookSecretCopyComplete(false)
+                    }}
+                    size="sm"
+                    variant="ghost"
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+                <p className="mt-2 text-xs text-blue-900">
+                  Watchtower will not show the full secret again after you dismiss it.
+                </p>
+              </div>
             )}
           </CardContent>
         </Card>
