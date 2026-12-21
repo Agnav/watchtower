@@ -5,6 +5,53 @@ Taskiq/Redis carries wake-ups; the outbox publisher and sweeper recover work
 that is delayed or lost. The local stack also starts an idempotent mock ticket
 service for tool calls.
 
+## Architecture and delivery guarantees
+
+```mermaid
+flowchart LR
+    Client --> API
+    API --> Postgres
+    API --> Outbox
+    Outbox --> Publisher
+    Publisher --> Redis
+    Redis --> Workers
+    Workers --> Postgres
+    Workers --> MockTools
+    Sweeper --> Postgres
+    Sweeper --> Outbox
+    Workers --> Jaeger
+    Prometheus --> Metrics
+    Grafana --> Prometheus
+```
+
+Postgres is the source of truth. The outbox is committed with run state before
+the publisher sends wake-ups through Redis. Workers claim runs with expiring
+leases; the sweeper restores stale work if a worker or Redis disappears.
+
+Delivery guarantees are intentionally not described as exactly-once:
+
+- Billing settlements are unique per logical model step, and tool requests use
+  `{run_id}:{step_index}` idempotency keys. A tool service must honor that key
+  to provide effectively-once side effects.
+- Provider calls are at-least-once. A worker can crash after a provider returns
+  and before the response is persisted, so a provider request may be repeated.
+  The tenant is not billed twice for a single logical step.
+- Webhook delivery is retried at-least-once up to eight attempts. Receivers
+  should deduplicate on `X-Watchtower-Event-Id`; polling remains authoritative.
+
+### Failure behavior
+
+| Failure | Recovery or guarantee |
+| --- | --- |
+| API process exits after accepting a run | The committed Postgres outbox event remains available to the publisher. |
+| Redis queue is flushed or unavailable | The sweeper finds stale queued work and recreates outbox events. |
+| Worker is killed during a step | The lease expires; the sweeper requeues work. Provider calls can repeat; step and ledger constraints fence duplicate persistence. |
+| Tool response is lost after the remote side effect | The retry uses the same `Idempotency-Key`; the tool service must return the original operation. |
+| Provider returns a transient error | Persisted retry/backoff runs before fallback or terminal failure. |
+| Webhook times out or returns non-2xx | The durable delivery retries up to eight times; admins can inspect exhaustion and clients can poll the run. |
+| Tenant credits or run budget are exhausted | Reservation is rejected before dispatch; balances are guarded against going negative. |
+| Payload retention expires | Eligible payloads are cleared while status, accounting, traces, and required replay/delivery data remain. |
+
 ## Start the local stack
 
 From the repository root:
@@ -190,8 +237,35 @@ entered again after a reload.
 
 ```sh
 uv run ruff check .
+uv run pyright
 uv run pytest -q
 docker compose config --quiet
 ```
 
 The integration suite uses real Postgres and Redis through Testcontainers.
+
+## Example agents and client demo
+
+Example immutable agent configs are in `examples/agents/`. After creating a
+tenant, registering the `create_ticket` tool where needed, and topping up its
+credits, publish an example and submit a run:
+
+```sh
+export WATCHTOWER_API_KEY='<TENANT_API_KEY>'
+uv run python examples/client_demo.py --agent data-extraction \
+  --input 'Extract the order number and requested delivery date.'
+```
+
+The demo prints the terminal run and model-grouped cost usage. It also prints
+the local Jaeger and Grafana URLs; search traces using the run ID and inspect
+the cost panels. `support-triage` and `chaos-test` are available as alternate
+agent names. The chaos agent's fake tool call behavior is enabled only when
+`WATCHTOWER_FAKE_TOOL_CALLS_ENABLED=true`.
+
+## M6 verification and benchmark
+
+`tests/chaos/README.md` documents the process-level chaos gate (1,000 runs,
+four worker containers, 5% transient errors, `SIGKILL`, Redis flush, and ten
+repetitions). For measured load results and benchmark setup, see
+`docs/M6-verification.md`. Measurements are local-environment-specific and are
+not model-quality claims.

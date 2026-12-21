@@ -30,9 +30,7 @@ async def test_submit_poll_and_idempotency_are_tenant_scoped(service_urls, migra
             )
             api_key = created.json()["api_key"]
             auth = {"Authorization": f"Bearer {api_key}"}
-            other_auth = {
-                "Authorization": f"Bearer {other_tenant_response.json()['api_key']}"
-            }
+            other_auth = {"Authorization": f"Bearer {other_tenant_response.json()['api_key']}"}
             payload = {"input": "summarize this", "tools": []}
 
             first = await client.post(
@@ -115,10 +113,7 @@ async def test_concurrent_idempotent_submissions_create_one_run(service_urls, mi
             payload = {"messages": [{"role": "user", "content": "hello"}]}
 
             responses = await asyncio.gather(
-                *(
-                    client.post("/v1/runs", headers=headers, json=payload)
-                    for _ in range(8)
-                )
+                *(client.post("/v1/runs", headers=headers, json=payload) for _ in range(8))
             )
 
             assert all(response.status_code == 202 for response in responses)
@@ -132,10 +127,7 @@ async def test_concurrent_idempotent_submissions_create_one_run(service_urls, mi
                 event_count = await session.scalar(
                     select(func.count())
                     .select_from(Outbox)
-                    .where(
-                        Outbox.payload["run_id"].as_string()
-                        == responses[0].json()["run_id"]
-                    )
+                    .where(Outbox.payload["run_id"].as_string() == responses[0].json()["run_id"])
                 )
             assert run_count == 1
             assert event_count == 1

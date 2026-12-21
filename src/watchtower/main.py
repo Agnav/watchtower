@@ -1,5 +1,6 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any, cast
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -25,9 +26,14 @@ from watchtower.observability.tracing import configure_tracing
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     configure_tracing(app.state.settings.otel_exporter_otlp_endpoint)
-    engine = create_async_engine(app.state.settings.database_url, pool_pre_ping=True)
+    engine = create_async_engine(
+        app.state.settings.database_url,
+        pool_pre_ping=True,
+        pool_size=app.state.settings.database_pool_size,
+        max_overflow=app.state.settings.database_pool_max_overflow,
+    )
     redis = Redis.from_url(
         app.state.settings.redis_url,
         decode_responses=True,
@@ -49,8 +55,8 @@ def create_app(config: Settings = settings) -> FastAPI:
     app = FastAPI(title="Watchtower", version="0.1.0", lifespan=lifespan)
     app.state.settings = config
     app.add_middleware(RequestSizeLimitMiddleware, max_bytes=config.max_request_bytes)
-    app.add_exception_handler(ApiError, api_error_handler)
-    app.add_exception_handler(RequestValidationError, validation_error_handler)
+    app.add_exception_handler(ApiError, cast(Any, api_error_handler))
+    app.add_exception_handler(RequestValidationError, cast(Any, validation_error_handler))
     app.include_router(tenants_router)
     app.include_router(billing_router)
     app.include_router(dead_letters_router)

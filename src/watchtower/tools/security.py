@@ -1,4 +1,5 @@
 import ipaddress
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpcore
@@ -74,7 +75,7 @@ class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
 
     def __init__(self, *, local_demo: bool) -> None:
         self.local_demo = local_demo
-        self.backend = httpcore.AnyIOBackend()
+        self.backend: Any = httpcore.AnyIOBackend()
 
     async def connect_tcp(
         self,
@@ -82,7 +83,7 @@ class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
         port: int,
         timeout: float | None = None,
         local_address: str | None = None,
-        socket_options=None,
+        socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
         stream = await self.backend.connect_tcp(
             host,
@@ -106,7 +107,7 @@ class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
         self,
         path: str,
         timeout: float | None = None,
-        socket_options=None,
+        socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
         raise httpcore.ConnectError("Unix socket tool destinations are not allowed")
 

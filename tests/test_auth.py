@@ -72,9 +72,7 @@ async def test_tenant_api_keys_are_hashed_revocable_and_isolated(service_urls, m
             )
             assert cross_tenant_revoke.status_code == 404
 
-            revoke = await client.delete(
-                f"/v1/api-keys/{additional_key['id']}", headers=first_auth
-            )
+            revoke = await client.delete(f"/v1/api-keys/{additional_key['id']}", headers=first_auth)
             assert revoke.status_code == 204
             revoked_key_auth = await client.get(
                 "/v1/api-keys",

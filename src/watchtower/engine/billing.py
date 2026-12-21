@@ -122,7 +122,8 @@ async def reserve_attempt(
             ModelAttempt.run_id == run.id,
         )
     )
-    max_run_cost = run.config_snapshot.get("limits", {}).get("max_cost_micros")
+    limits = run.config_snapshot.get("limits")
+    max_run_cost = limits.get("max_cost_micros") if isinstance(limits, dict) else None
     if isinstance(max_run_cost, int) and int(run_total or 0) + estimate > max_run_cost:
         return None, "budget_exceeded"
     if (

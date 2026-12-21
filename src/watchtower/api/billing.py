@@ -15,6 +15,10 @@ from watchtower.db.session import get_session
 router = APIRouter(tags=["billing"])
 
 
+def _period_string(value: object) -> str:
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
 class ModelPriceInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -177,12 +181,10 @@ async def usage(
     return {
         "group_by": group_by,
         "balance_micros": int(tenant_record.balance_micros) if tenant_record else 0,
-        "monthly_budget_micros": (
-            tenant_record.monthly_budget_micros if tenant_record else None
-        ),
+        "monthly_budget_micros": (tenant_record.monthly_budget_micros if tenant_record else None),
         "items": [
             {
-                "period": item[0].isoformat() if hasattr(item[0], "isoformat") else item[0],
+                "period": _period_string(item[0]),
                 "provider_cost_micros": int(item[1]),
                 "markup_micros": int(item[2]),
                 "fee_micros": int(item[3]),

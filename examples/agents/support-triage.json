@@ -1,0 +1,15 @@
+{
+  "system_prompt": "Triage the user's support issue. Summarize the issue, identify urgency, and ask for only missing information. Use create_ticket only when a concrete follow-up is required.",
+  "model_policy": {
+    "mode": "fixed",
+    "provider": "fake",
+    "model": "fake",
+    "max_output_tokens": 256
+  },
+  "tools": ["create_ticket"],
+  "limits": {
+    "max_steps": 8,
+    "max_duration_s": 120
+  },
+  "key_source": "platform"
+}

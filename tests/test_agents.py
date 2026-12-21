@@ -28,9 +28,7 @@ async def test_agent_versions_are_immutable_and_runs_keep_resolved_snapshot(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(
-        Settings(**service_urls, admin_token=ADMIN_TOKEN, master_key=MASTER_KEY)
-    )
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN, master_key=MASTER_KEY))
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             auth = await create_tenant(client, "saved-agent-owner")

@@ -60,16 +60,23 @@ async def publish_version(
     tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentVersionResponse:
-    if not name or len(name) > 128 or not name[0].isalpha() or not all(
-        char.isalnum() or char in "_-" for char in name
+    if (
+        not name
+        or len(name) > 128
+        or not name[0].isalpha()
+        or not all(char.isalnum() or char in "_-" for char in name)
     ):
         raise ApiError(422, "invalid_agent_name", "Agent name has an invalid format")
 
     tools = (
-        await session.scalars(
-            select(Tool).where(Tool.tenant_id == tenant.id, Tool.name.in_(body.tools))
-        )
-    ).all() if body.tools else []
+        (
+            await session.scalars(
+                select(Tool).where(Tool.tenant_id == tenant.id, Tool.name.in_(body.tools))
+            )
+        ).all()
+        if body.tools
+        else []
+    )
     by_name = {tool.name: tool for tool in tools}
     missing = set(body.tools) - by_name.keys()
     if missing:
@@ -86,9 +93,7 @@ async def publish_version(
         .on_conflict_do_nothing(index_elements=[Agent.tenant_id, Agent.name])
     )
     agent = await session.scalar(
-        select(Agent)
-        .where(Agent.tenant_id == tenant.id, Agent.name == name)
-        .with_for_update()
+        select(Agent).where(Agent.tenant_id == tenant.id, Agent.name == name).with_for_update()
     )
     if agent is None:
         await session.rollback()

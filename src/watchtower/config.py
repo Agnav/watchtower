@@ -7,6 +7,8 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://watchtower:watchtower@localhost:5432/watchtower"
     redis_url: str = "redis://localhost:6379/0"
+    database_pool_size: int = Field(default=5, ge=1, le=100)
+    database_pool_max_overflow: int = Field(default=10, ge=0, le=100)
     admin_token: str | None = None
     master_key: str | None = None
     local_demo: bool = False
@@ -24,6 +26,12 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     otel_exporter_otlp_endpoint: str | None = None
     payload_retention_days: int = Field(default=30, ge=1, le=3650)
+    fake_failure_probability: float = Field(default=0, ge=0, le=1)
+    fake_latency_s: float = Field(default=0, ge=0, le=60)
+    fake_seed: int = 0
+    fake_tool_calls_enabled: bool = False
+    worker_lease_s: float = Field(default=60, gt=0, le=3600)
+    sweeper_interval_s: float = Field(default=15, gt=0, le=3600)
 
 
 settings = Settings()

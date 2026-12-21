@@ -236,7 +236,7 @@ async def test_executor_sends_encrypted_bearer_token_and_stable_headers(monkeypa
 
     monkeypatch.setattr(
         executor_module,
-        "_make_transport",
+        "make_guarded_transport",
         lambda settings: httpx.MockTransport(handler),
     )
     result = await execute_tool(

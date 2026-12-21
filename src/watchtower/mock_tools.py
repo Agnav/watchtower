@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(title="Watchtower mock tools")
 tickets_by_key: dict[str, dict[str, str]] = {}
+request_counts_by_key: dict[str, int] = {}
 
 
 class TicketRequest(BaseModel):
@@ -19,6 +20,7 @@ async def create_ticket(
 ) -> dict[str, str]:
     if not idempotency_key:
         raise HTTPException(status_code=400, detail="Idempotency-Key is required")
+    request_counts_by_key[idempotency_key] = request_counts_by_key.get(idempotency_key, 0) + 1
     existing = tickets_by_key.get(idempotency_key)
     if existing is not None:
         return existing
@@ -29,6 +31,12 @@ async def create_ticket(
     }
     tickets_by_key[idempotency_key] = ticket
     return ticket
+
+
+@app.get("/__chaos__/ticket-stats")
+async def ticket_stats() -> dict[str, int]:
+    """Expose idempotency counts to the local chaos-test harness."""
+    return request_counts_by_key.copy()
 
 
 @app.get("/healthz")

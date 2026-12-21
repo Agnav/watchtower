@@ -22,13 +22,10 @@ async def list_api_keys(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[ApiKeyMetadata]:
     result = await session.scalars(
-        select(ApiKey)
-        .where(ApiKey.tenant_id == tenant.id)
-        .order_by(ApiKey.created_at, ApiKey.id)
+        select(ApiKey).where(ApiKey.tenant_id == tenant.id).order_by(ApiKey.created_at, ApiKey.id)
     )
     return [
-        ApiKeyMetadata.model_validate(api_key, from_attributes=True)
-        for api_key in result.all()
+        ApiKeyMetadata.model_validate(api_key, from_attributes=True) for api_key in result.all()
     ]
 
 

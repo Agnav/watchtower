@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -15,13 +16,14 @@ from watchtower.core.secrets import decrypt_secret
 from watchtower.db.models import ModelAttempt, Outbox, Run, Tenant, WebhookDelivery
 from watchtower.observability.logging import log_event
 from watchtower.observability.metrics import increment
-from watchtower.tools.executor import _make_transport
+from watchtower.tools.executor import make_guarded_transport
 from watchtower.tools.security import ToolDestinationError, validate_tool_url
 
 MAX_DELIVERY_ATTEMPTS = 8
 DELIVERY_BASE_DELAY_S = 10 * 60
 DELIVERY_MAX_DELAY_S = 10 * 60 * 60
 DELIVERY_WINDOW = timedelta(hours=24)
+WebhookClientFactory = Callable[[], httpx.AsyncClient]
 
 
 async def record_terminal_delivery(
@@ -124,7 +126,7 @@ async def deliver_webhook_once(
     *,
     settings: Settings,
     now: datetime | None = None,
-    client_factory=None,
+    client_factory: WebhookClientFactory | None = None,
 ) -> str:
     current_time = now or datetime.now(UTC)
     async with session_factory() as session:
@@ -166,7 +168,7 @@ async def deliver_webhook_once(
         attempt = delivery.attempts
         factory = client_factory or (
             lambda: httpx.AsyncClient(
-                transport=_make_transport(settings),
+                transport=make_guarded_transport(settings),
                 timeout=10,
                 follow_redirects=False,
                 trust_env=False,

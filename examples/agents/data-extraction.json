@@ -1,0 +1,15 @@
+{
+  "system_prompt": "Extract the requested fields from the user's text. Return a concise JSON object, use null for missing values, and do not infer facts.",
+  "model_policy": {
+    "mode": "fixed",
+    "provider": "fake",
+    "model": "fake",
+    "max_output_tokens": 512
+  },
+  "tools": [],
+  "limits": {
+    "max_steps": 4,
+    "max_duration_s": 120
+  },
+  "key_source": "platform"
+}

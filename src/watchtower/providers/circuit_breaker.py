@@ -1,5 +1,6 @@
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -18,7 +19,7 @@ class ProviderCircuitBreakers:
         *,
         failure_threshold: int = 5,
         open_s: float = 30,
-        clock=time.monotonic,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.failure_threshold = failure_threshold
         self.open_s = open_s

@@ -26,9 +26,7 @@ async def api_error_handler(request: Request, error: ApiError) -> JSONResponse:
     )
 
 
-async def validation_error_handler(
-    request: Request, error: RequestValidationError
-) -> JSONResponse:
+async def validation_error_handler(request: Request, error: RequestValidationError) -> JSONResponse:
     details = [
         {
             "field": ".".join(str(part) for part in issue["loc"] if part != "body"),

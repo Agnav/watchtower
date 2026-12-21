@@ -1,4 +1,5 @@
 import json
+from typing import Any, cast
 
 from prometheus_client import (
     CollectorRegistry,
@@ -28,6 +29,8 @@ METRIC_LABELS = {
 HISTOGRAM_NAMES = {"watchtower_step_duration_seconds"}
 GAUGE_NAMES = {"watchtower_breaker_state", "watchtower_outbox_lag_seconds"}
 PREFIX = "watchtower:metrics:"
+
+
 def metric_key(name: str, labels: dict[str, str]) -> str:
     return f"{PREFIX}{name}:{json.dumps(labels, sort_keys=True, separators=(',', ':'))}"
 
@@ -53,7 +56,7 @@ async def increment(
                 pipeline.hincrby(key, "bucket:+Inf", 1)
                 await pipeline.execute()
             else:
-                await redis.hincrbyfloat(key, "value", value)
+                await cast(Any, redis.hincrbyfloat(key, "value", value))
     except RedisError:
         return
 
@@ -66,7 +69,10 @@ async def set_gauge(
 ) -> None:
     try:
         async with Redis.from_url(redis_url, decode_responses=True) as redis:
-            await redis.hset(metric_key(name, labels or {}), mapping={"value": value})
+            await cast(
+                Any,
+                redis.hset(metric_key(name, labels or {}), mapping={"value": value}),
+            )
     except RedisError:
         return
 
@@ -96,7 +102,7 @@ class RedisMetricsCollector:
                 continue
             try:
                 labels = json.loads(raw_labels)
-                fields = self.redis.hgetall(key)
+                fields = cast(dict[str, str], self.redis.hgetall(key))
             except (TypeError, ValueError):
                 continue
             if isinstance(labels, dict):

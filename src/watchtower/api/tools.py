@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -59,7 +59,7 @@ def _response(tool: Tool) -> ToolResponse:
         name=tool.name,
         description=tool.description,
         url=tool.url,
-        input_schema=tool.input_schema,
+        input_schema=cast(dict[str, JsonValue], tool.input_schema),
         auth_type=tool.auth_type,
         timeout_ms=tool.timeout_ms,
     )
@@ -126,9 +126,7 @@ async def list_tools(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[ToolResponse]:
     tools = (
-        await session.scalars(
-            select(Tool).where(Tool.tenant_id == tenant.id).order_by(Tool.name)
-        )
+        await session.scalars(select(Tool).where(Tool.tenant_id == tenant.id).order_by(Tool.name))
     ).all()
     return [_response(tool) for tool in tools]
 
@@ -139,9 +137,7 @@ async def delete_tool(
     tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Response:
-    tool = await session.scalar(
-        select(Tool).where(Tool.tenant_id == tenant.id, Tool.name == name)
-    )
+    tool = await session.scalar(select(Tool).where(Tool.tenant_id == tenant.id, Tool.name == name))
     if tool is None:
         raise ApiError(404, "not_found", "Tool not found")
     await session.delete(tool)

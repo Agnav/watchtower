@@ -141,9 +141,7 @@ async def test_active_run_limit_is_atomic_and_replay_does_not_take_another_slot(
             auth = await create_tenant(client, "active-limit")
             async with app.state.session_factory() as session:
                 await session.execute(
-                    update(Tenant)
-                    .where(Tenant.id == tenant_id(auth))
-                    .values(max_concurrent_runs=1)
+                    update(Tenant).where(Tenant.id == tenant_id(auth)).values(max_concurrent_runs=1)
                 )
                 await session.commit()
 

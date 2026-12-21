@@ -85,7 +85,7 @@ def install_ticket_transport(
 
     monkeypatch.setattr(
         executor_module,
-        "_make_transport",
+        "make_guarded_transport",
         lambda settings: httpx.MockTransport(handler),
     )
 

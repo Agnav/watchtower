@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from threading import Lock
 from typing import Any
@@ -64,7 +64,7 @@ def step_span(
     step_index: int,
     provider: str | None,
     model: str | None,
-) -> Iterator[Any]:
+) -> Generator[Any, None, None]:
     context = propagate.extract({"traceparent": traceparent}) if traceparent else None
     with _tracer.start_as_current_span(
         f"step.{action}",

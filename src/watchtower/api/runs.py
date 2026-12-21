@@ -2,7 +2,7 @@ import base64
 import binascii
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
@@ -347,7 +347,7 @@ async def submit_run(
             "tools": agent_config.get("tools", []),
         }
     else:
-        input_value = body.input if body.input is not None else body.messages
+        input_value = cast(JsonValue, body.input if body.input is not None else body.messages)
         tool_rows = (
             (
                 await session.scalars(
@@ -520,6 +520,6 @@ async def get_run(
     return RunStatus(
         run_id=run.id,
         status=run.status,
-        result=run.result,
-        error=run.error,
+        result=cast(JsonValue | None, run.result),
+        error=cast(dict[str, JsonValue] | None, run.error),
     )

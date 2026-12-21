@@ -38,11 +38,13 @@ async def publish_pending(
             )
         ).all()
         for event in events:
+            advance_run_id: str | None = None
             if event.topic == "advance":
-                run_id = event.payload.get("run_id")
-                if not isinstance(run_id, str):
+                raw_run_id = event.payload.get("run_id")
+                if not isinstance(raw_run_id, str):
                     continue
-                await enqueue_advance(run_id)
+                advance_run_id = raw_run_id
+                await enqueue_advance(raw_run_id)
             elif event.topic == "webhook" and enqueue_webhook is not None:
                 delivery_id = event.payload.get("delivery_id")
                 if not isinstance(delivery_id, str):
@@ -51,8 +53,8 @@ async def publish_pending(
             else:
                 continue
             event.published_at = current_time
-            if event.topic == "advance":
-                run = await session.get(Run, UUID(run_id))
+            if advance_run_id is not None:
+                run = await session.get(Run, UUID(advance_run_id))
                 if run is not None:
                     run.last_enqueued_at = current_time
             published_count += 1

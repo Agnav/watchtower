@@ -108,6 +108,12 @@ async def test_advance_persists_a_fake_model_step_and_ignores_duplicate_job(
             ).all()
             tenant = await session.get(Tenant, run.tenant_id if run else None)
             if attempt is not None:
+                model_step = next(step for step in steps if step.type == "model")
+                assert model_step.started_at is not None
+                assert model_step.finished_at is not None
+                assert attempt.finished_at is not None
+                assert model_step.started_at <= attempt.started_at
+                assert attempt.finished_at <= model_step.finished_at
                 await settle_attempt(
                     session,
                     attempt=attempt,
