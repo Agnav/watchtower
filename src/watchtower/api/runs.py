@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -33,6 +33,8 @@ class RunSubmission(BaseModel):
             raise ValueError("Provide exactly one of input or messages")
         if self.messages is not None and not self.messages:
             raise ValueError("messages must contain at least one message")
+        if any(limit <= 0 for limit in self.limits.values()):
+            raise ValueError("run limits must be positive")
         return self
 
 
@@ -71,6 +73,7 @@ async def submit_run(
         "limits": body.limits,
         "key_source": body.key_source,
     }
+    max_duration_s = body.limits.get("max_duration_s", 120)
 
     insert_run = (
         postgres_insert(Run)
@@ -82,6 +85,7 @@ async def submit_run(
             idempotency_key=key,
             request_hash=request_hash,
             input=input_value,
+            deadline_at=datetime.now(UTC) + timedelta(seconds=max_duration_s),
         )
         .on_conflict_do_nothing(
             index_elements=[Run.tenant_id, Run.idempotency_key],

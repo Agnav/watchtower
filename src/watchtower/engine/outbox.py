@@ -1,10 +1,11 @@
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from watchtower.db.models import Outbox
+from watchtower.db.models import Outbox, Run
 
 EnqueueAdvance = Callable[[str], Awaitable[None]]
 
@@ -38,6 +39,9 @@ async def publish_pending(
                 continue
             await enqueue_advance(run_id)
             event.published_at = current_time
+            run = await session.get(Run, UUID(run_id))
+            if run is not None:
+                run.last_enqueued_at = current_time
             published_count += 1
         await session.commit()
     return published_count

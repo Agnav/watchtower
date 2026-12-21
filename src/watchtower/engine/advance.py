@@ -132,6 +132,20 @@ async def _persist_success(
         return True
 
 
+async def _release_claim(
+    run_id: UUID,
+    claim_token: str,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        await session.execute(
+            update(Run)
+            .where(Run.id == run_id, Run.locked_by == claim_token)
+            .values(status="queued", locked_by=None, locked_until=None)
+        )
+        await session.commit()
+
+
 async def advance(
     run_id: UUID,
     session_factory: async_sessionmaker[AsyncSession],
@@ -241,6 +255,9 @@ async def advance(
             clock=clock,
         )
         return False
+    except asyncio.CancelledError:
+        await _release_claim(run_id, claim_token, session_factory)
+        raise
     finally:
         heartbeat.cancel()
         try:
