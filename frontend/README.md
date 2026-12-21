@@ -1,6 +1,6 @@
 # Watchtower frontend
 
-The M1 operator console is a React + TypeScript app using TanStack Query,
+The Watchtower operator console is a React + TypeScript app using TanStack Query,
 Zustand, shadcn/ui, and Tailwind CSS.
 
 ## Run locally
@@ -33,13 +33,14 @@ token. Do not use that default outside the local demo.
   `http://mock-tools:8081/tools/create_ticket` from the API/worker network.
 - Submit text, JSON, or messages input and poll a run until it succeeds or
   fails. Tool permission is opt-in per run.
+- Publish immutable saved-agent versions and submit runs with the latest version.
+- Browse/filter run history, inspect ordered step status, and request cancellation.
 - See API liveness and dependency readiness independently.
 
-M1 has no run-list or step-trace API, so the console follows the run currently
-submitted in the tab rather than showing durable run history. The Fake provider
-does not invoke tools by itself. API keys and tool bearer secrets are kept in
-memory and are cleared on disconnect or page reload; tenant keys must be entered
-again after a reload.
+The Fake provider does not invoke tools by itself. API keys and tool bearer
+secrets are kept in memory and are cleared on disconnect or page reload; tenant
+keys must be entered again after a reload. Cancellation is observed at a step
+boundary and does not stop an external call already in progress.
 
 ## Checks
 

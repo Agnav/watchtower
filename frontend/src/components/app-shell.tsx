@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react'
 import {
   Activity,
   ArrowUpRight,
+  Bot,
   Boxes,
   KeyRound,
   Orbit,
@@ -12,10 +13,11 @@ import {
 import { StatusIndicator } from '@/features/status/status-indicator'
 import { useConnectionStore } from '@/stores/connection-store'
 
-export type ConsolePage = 'runs' | 'tools' | 'access'
+export type ConsolePage = 'runs' | 'agents' | 'tools' | 'access'
 
 const navigation: Array<{ id: ConsolePage; label: string; icon: typeof Play }> = [
   { id: 'runs', label: 'Runs', icon: Play },
+  { id: 'agents', label: 'Agents', icon: Bot },
   { id: 'tools', label: 'Tools', icon: Boxes },
   { id: 'access', label: 'Access', icon: KeyRound },
 ]
@@ -79,8 +81,8 @@ export function AppShell({
             <span className="font-semibold">Watchtower</span>
           </div>
           <div className="hidden lg:block">
-            <p className="text-sm font-medium text-slate-900">M1 workspace</p>
-            <p className="mt-0.5 text-xs text-slate-500">Local reliability demo</p>
+            <p className="text-sm font-medium text-slate-900">M2 workspace</p>
+            <p className="mt-0.5 text-xs text-slate-500">Run management and saved agents</p>
           </div>
           <div className="flex items-center gap-4">
             <StatusIndicator />
@@ -121,7 +123,7 @@ export function AppShell({
         </main>
 
         <footer className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-5 text-xs text-slate-500 sm:px-8 lg:px-10">
-          <span>Watchtower · M1 local console</span>
+            <span>Watchtower · operator console</span>
           <span className="flex items-center gap-1.5">
             <Settings2 aria-hidden="true" className="size-3.5" />
             Credentials stay in memory
