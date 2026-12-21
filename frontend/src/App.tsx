@@ -4,6 +4,7 @@ import { AccessPage } from '@/features/access/access-page'
 import { AgentsPage } from '@/features/agents/agents-page'
 import { RunsPage } from '@/features/runs/runs-page'
 import { ToolsPage } from '@/features/tools/tools-page'
+import { UsagePage } from '@/features/usage/usage-page'
 import { queryClient } from '@/lib/query-client'
 
 function App() {
@@ -19,6 +20,8 @@ function App() {
             <RunsPage navigate={navigate} />
           ) : page === 'tools' ? (
             <ToolsPage navigate={navigate} />
+          ) : page === 'usage' ? (
+            <UsagePage navigate={navigate} />
           ) : null
         }
       </AppShell>
