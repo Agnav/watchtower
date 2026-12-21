@@ -19,7 +19,7 @@ from watchtower.db.models import (
     Step,
     Tool,
 )
-from watchtower.engine.billing import reserve_attempt, settle_attempt
+from watchtower.engine.billing import Price, calculate_cost, reserve_attempt, settle_attempt
 from watchtower.observability.logging import log_event
 from watchtower.observability.metrics import increment, update_breaker_gauges
 from watchtower.observability.tracing import step_span
@@ -226,6 +226,7 @@ async def _persist_step(
             "step_completed",
             run_id=str(run.id),
             tenant_id=str(run.tenant_id),
+            trace_id=run.traceparent.split("-")[1] if run.traceparent else None,
             step_index=step.step_index,
             provider=step.provider or "tool",
             model=step.model or "",
@@ -330,6 +331,7 @@ async def _persist_provider_failure(
             "model_attempt_failed",
             run_id=str(run.id),
             tenant_id=str(run.tenant_id),
+            trace_id=run.traceparent.split("-")[1] if run.traceparent else None,
             step_index=step.step_index,
             provider=step.provider or "unknown",
             model=step.model or "",
@@ -603,6 +605,7 @@ async def advance_one_step(
     execute = tool_executor or execute_tool
     claim_token = f"{worker_id}:{uuid4()}"
     now = clock()
+    fallback_from_model: str | None = None
     async with session_factory() as session:
         claim = (
             update(Run)
@@ -866,6 +869,18 @@ async def advance_one_step(
                 platform_fee_micros=active_settings.platform_fee_per_step_micros,
                 started_at=now,
             )
+            if attempt_record is not None and attempt_record.attempt > 1:
+                previous_attempt = await session.scalar(
+                    select(ModelAttempt)
+                    .where(
+                        ModelAttempt.step_id == step.id,
+                        ModelAttempt.attempt < attempt_record.attempt,
+                    )
+                    .order_by(ModelAttempt.attempt.desc())
+                    .limit(1)
+                )
+                if previous_attempt is not None and previous_attempt.model != model_name:
+                    fallback_from_model = previous_attempt.model
             if attempt_record is None:
                 provider_circuit_breakers.release_probe(
                     provider_name,
@@ -932,6 +947,17 @@ async def advance_one_step(
                 provider=provider_name,
                 model=model_name,
             ) as span:
+                span.set_attribute("watchtower.attempt", step.attempt)
+                span.set_attribute(
+                    "watchtower.key_source", str(snapshot.get("key_source", "platform"))
+                )
+                if attempt_record is not None:
+                    span.set_attribute(
+                        "watchtower.budget_exposure_micros",
+                        attempt_record.budget_exposure_micros,
+                    )
+                if fallback_from_model is not None:
+                    span.set_attribute("watchtower.fallback_from_model", fallback_from_model)
                 if tenant_provider_key is not None:
                     completion = await provider.complete(
                         completion_request,
@@ -941,6 +967,25 @@ async def advance_one_step(
                     completion = await provider.complete(completion_request)
                 span.set_attribute("watchtower.tokens_in", completion.input_tokens)
                 span.set_attribute("watchtower.tokens_out", completion.output_tokens)
+                if attempt_record is not None:
+                    actual_cost = calculate_cost(
+                        input_tokens=completion.input_tokens,
+                        output_tokens=completion.output_tokens,
+                        price=Price(
+                            attempt_record.provider,
+                            attempt_record.model,
+                            attempt_record.input_micros_per_1k,
+                            attempt_record.output_micros_per_1k,
+                        ),
+                        key_source=attempt_record.key_source,
+                        markup_bps=attempt_record.markup_bps,
+                        platform_fee_micros=attempt_record.platform_fee_micros,
+                    )
+                    span.set_attribute(
+                        "watchtower.provider_cost_micros",
+                        actual_cost.provider_cost_micros,
+                    )
+                    span.set_attribute("watchtower.billed_micros", actual_cost.billed_micros)
             provider_circuit_breakers.success(
                 provider_name or "fake",
                 tenant_id=str(tenant_id)

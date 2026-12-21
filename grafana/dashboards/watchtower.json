@@ -69,8 +69,17 @@
       "gridPos": { "h": 6, "w": 12, "x": 12, "y": 16 },
       "id": 7,
       "targets": [{ "expr": "watchtower_breaker_state", "legendFormat": "{{scope}} / {{provider}}", "refId": "A" }],
-      "title": "Circuit breakers (0 closed, 1 open)",
+      "title": "Circuit breakers (0 closed, 1 open, 2 half-open)",
       "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "id": 8,
+      "targets": [{ "expr": "sum by (from_model, to_model) (rate(watchtower_fallback_total[5m]))", "legendFormat": "{{from_model}} → {{to_model}}", "refId": "A" }],
+      "title": "Model fallback rate",
+      "type": "timeseries"
     }
   ],
   "refresh": "15s",

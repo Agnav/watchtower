@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 SAFE_FIELDS = {
     "run_id",
     "tenant_id",
+    "trace_id",
     "step_index",
     "provider",
     "model",

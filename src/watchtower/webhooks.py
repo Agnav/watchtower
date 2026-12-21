@@ -146,6 +146,12 @@ async def deliver_webhook_once(
             delivery.last_error = "Webhook delivery retry window expired"
             await session.commit()
             return "failed"
+        run = await session.get(Run, delivery.run_id)
+        run_id_for_log = str(delivery.run_id)
+        tenant_id_for_log = str(run.tenant_id) if run is not None else None
+        trace_id_for_log = (
+            run.traceparent.split("-")[1] if run is not None and run.traceparent else None
+        )
         try:
             validate_tool_url(delivery.url, local_demo=settings.local_demo)
             secret = decrypt_secret(delivery.encrypted_secret, settings.master_key)
@@ -207,6 +213,7 @@ async def deliver_webhook_once(
             completed_at - delivery.created_at >= DELIVERY_WINDOW
         ):
             delivery.status = "failed"
+            outcome = "failed"
         else:
             delay_s = min(DELIVERY_MAX_DELAY_S, DELIVERY_BASE_DELAY_S * (2 ** (attempt - 1)))
             delivery.next_attempt_at = completed_at + timedelta(seconds=delay_s)
@@ -222,6 +229,9 @@ async def deliver_webhook_once(
         "webhook_delivery_attempted",
         delivery_id=str(delivery_id_for_log),
         event_id=str(event_id),
+        run_id=run_id_for_log,
+        tenant_id=tenant_id_for_log,
+        trace_id=trace_id_for_log,
         attempt=attempt,
         status=outcome,
     )

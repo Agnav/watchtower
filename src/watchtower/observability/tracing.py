@@ -82,6 +82,5 @@ def step_span(
             yield span
         except Exception as error:
             span.set_attribute("watchtower.error_class", type(error).__name__)
-            span.record_exception(error)
             span.set_status(Status(StatusCode.ERROR))
             raise

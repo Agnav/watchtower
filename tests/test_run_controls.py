@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -7,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 
 from watchtower.config import Settings
-from watchtower.db.models import Run, Step
+from watchtower.db.models import Run, Step, WebhookDelivery
 from watchtower.engine.advance import advance
 from watchtower.engine.sweeper import sweep_once
 from watchtower.main import create_app
@@ -42,6 +44,83 @@ async def create_tenant(client: AsyncClient, name: str) -> dict[str, str]:
         json={"amount_micros": 1_000_000, "reason": "test run credits"},
     )
     return {"Authorization": f"Bearer {response.json()['api_key']}"}
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_cancel_and_deadline_transitions_create_webhook_deliveries(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    master_key = base64.b64encode(b"c" * 32).decode()
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN, master_key=master_key))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            auth = await create_tenant(client, "terminal-webhooks")
+            await client.post("/v1/webhook-secret", headers=auth)
+            cancelled = await client.post(
+                "/v1/runs",
+                headers=auth,
+                json={"input": "cancel me", "webhook_url": "https://receiver.example/cancel"},
+            )
+            expired = await client.post(
+                "/v1/runs",
+                headers=auth,
+                json={"input": "expire me", "webhook_url": "https://receiver.example/expire"},
+            )
+            limited = await client.post(
+                "/v1/runs",
+                headers=auth,
+                json={
+                    "input": "limit me",
+                    "webhook_url": "https://receiver.example/limit",
+                },
+            )
+            cancel_id = UUID(cancelled.json()["run_id"])
+            expired_id = UUID(expired.json()["run_id"])
+            limited_id = UUID(limited.json()["run_id"])
+            cancel_result = await client.post(f"/v1/runs/{cancel_id}/cancel", headers=auth)
+
+        now = datetime.now(UTC)
+        async with app.state.session_factory() as session:
+            expired_run = await session.get(Run, expired_id)
+            limited_run = await session.get(Run, limited_id)
+            assert expired_run is not None
+            assert limited_run is not None
+            expired_run.status = "running"
+            expired_run.locked_until = now - timedelta(seconds=1)
+            expired_run.deadline_at = now - timedelta(seconds=1)
+            limited_run.config_snapshot = {
+                **limited_run.config_snapshot,
+                "limits": {"max_steps": 0},
+            }
+            await session.commit()
+        sweep_result = await sweep_once(app.state.session_factory, now=now)
+        limited_result = await advance(
+            limited_id,
+            app.state.session_factory,
+            {"fake": FakeProvider()},
+            worker_id="step-limit-worker",
+            settings=app.state.settings,
+        )
+        async with app.state.session_factory() as session:
+            deliveries = (
+                await session.scalars(
+                    select(WebhookDelivery).where(
+                        WebhookDelivery.run_id.in_((cancel_id, expired_id, limited_id))
+                    )
+                )
+            ).all()
+        events = {json.loads(delivery.body)["status"] for delivery in deliveries}
+        by_url = {delivery.url: json.loads(delivery.body) for delivery in deliveries}
+
+    assert cancel_result.json()["status"] == "cancelled"
+    assert sweep_result.deadline_failed == 1
+    assert limited_result is False
+    assert len(deliveries) == 3
+    assert events == {"cancelled", "failed"}
+    assert by_url["https://receiver.example/expire"]["error"]["code"] == "deadline_exceeded"
+    assert by_url["https://receiver.example/limit"]["error"]["code"] == "max_steps_exceeded"
 
 
 @pytest.mark.usefixtures("configured_env")
