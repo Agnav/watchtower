@@ -91,6 +91,12 @@ class StepInspection(BaseModel):
     error_message: str | None
 
 
+class RunCancellation(BaseModel):
+    run_id: UUID
+    status: str
+    cancel_requested: bool
+
+
 def _encode_cursor(created_at: datetime, run_id: UUID) -> str:
     value = json.dumps([created_at.isoformat(), str(run_id)], separators=(",", ":"))
     return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
@@ -213,6 +219,41 @@ async def list_run_steps(
         )
         for step in steps
     ]
+
+
+@router.post("/{run_id}/cancel", response_model=RunCancellation)
+async def cancel_run(
+    run_id: UUID,
+    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> RunCancellation:
+    now = datetime.now(UTC)
+    run = await session.scalar(
+        select(Run)
+        .where(Run.id == run_id, Run.tenant_id == tenant.id)
+        .with_for_update()
+    )
+    if run is None:
+        raise ApiError(404, "not_found", "Run not found")
+    if run.status not in {"queued", "running"}:
+        return RunCancellation(
+            run_id=run.id,
+            status=run.status,
+            cancel_requested=run.cancel_requested,
+        )
+    if run.status == "queued" or run.locked_until is None or run.locked_until < now:
+        run.status = "cancelled"
+        run.cancel_requested = True
+        run.locked_by = None
+        run.locked_until = None
+    else:
+        run.cancel_requested = True
+    await session.commit()
+    return RunCancellation(
+        run_id=run.id,
+        status=run.status,
+        cancel_requested=run.cancel_requested,
+    )
 
 
 @router.post("", response_model=RunAccepted, status_code=status.HTTP_202_ACCEPTED)

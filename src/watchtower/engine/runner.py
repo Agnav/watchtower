@@ -47,11 +47,15 @@ async def _release_claim(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     async with session_factory() as session:
-        await session.execute(
-            update(Run)
+        run = await session.scalar(
+            select(Run)
             .where(Run.id == run_id, Run.locked_by == claim_token)
-            .values(status="queued", locked_by=None, locked_until=None)
+            .with_for_update()
         )
+        if run is not None:
+            run.status = "cancelled" if run.cancel_requested else "queued"
+            run.locked_by = None
+            run.locked_until = None
         await session.commit()
 
 
@@ -124,7 +128,9 @@ async def _persist_step(
         run.step_count += 1
         run.locked_by = None
         run.locked_until = None
-        if final:
+        if run.cancel_requested:
+            run.status = "cancelled"
+        elif final:
             run.status = "succeeded"
             run.result = response.get("text")
         else:
@@ -168,11 +174,56 @@ async def _persist_provider_failure(
         step.status = "failed"
         step.error = {"class": error.kind, "message": str(error)}
         step.finished_at = now
-        run.status = "failed"
-        run.error = {"code": error.kind, "message": str(error)}
+        run.status = "cancelled" if run.cancel_requested else "failed"
+        if not run.cancel_requested:
+            run.error = {"code": error.kind, "message": str(error)}
         run.locked_by = None
         run.locked_until = None
         await session.commit()
+
+
+async def _check_dispatch_guards(
+    run_id: UUID,
+    claim_token: str,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    clock: Clock,
+) -> bool:
+    now = clock()
+    async with session_factory() as session:
+        run = await session.scalar(
+            select(Run)
+            .where(
+                Run.id == run_id,
+                Run.locked_by == claim_token,
+                Run.locked_until > now,
+            )
+            .with_for_update()
+        )
+        if run is None:
+            return False
+        limits = run.config_snapshot.get("limits", {})
+        max_steps = limits.get("max_steps") if isinstance(limits, dict) else None
+        if run.cancel_requested:
+            run.status = "cancelled"
+        elif run.deadline_at <= now:
+            run.status = "failed"
+            run.error = {
+                "code": "deadline_exceeded",
+                "message": "Run exceeded its deadline",
+            }
+        elif isinstance(max_steps, int) and run.step_count >= max_steps:
+            run.status = "failed"
+            run.error = {
+                "code": "max_steps_exceeded",
+                "message": "Run exceeded its maximum step count",
+            }
+        else:
+            return True
+        run.locked_by = None
+        run.locked_until = None
+        await session.commit()
+        return False
 
 
 async def advance_one_step(
@@ -224,6 +275,13 @@ async def advance_one_step(
             )
         )
         if owned is None:
+            return False
+        if not await _check_dispatch_guards(
+            run_id,
+            claim_token,
+            session_factory,
+            clock=clock,
+        ):
             return False
 
         completed_steps = list(
