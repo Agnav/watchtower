@@ -34,6 +34,30 @@ curl -X POST http://localhost:8000/v1/admin/tenants \
   -d '{"name":"demo"}'
 ```
 
+Tenants start with a zero credit balance. Configure the Fake model price and
+top up a tenant before its first model step:
+
+```sh
+curl -X PUT http://localhost:8000/v1/admin/model-prices \
+  -H 'Authorization: Bearer local-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"fake","model":"fake","input_micros_per_1k":100,"output_micros_per_1k":200}'
+
+curl -X POST http://localhost:8000/v1/admin/tenants/<TENANT_ID>/top-ups \
+  -H 'Authorization: Bearer local-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"amount_micros":1000000,"reason":"local demo credits"}'
+```
+
+Set an optional monthly budget through
+`PUT /v1/admin/tenants/{tenant_id}/budget` with
+`{"monthly_budget_micros":5000000}`. Usage is available from
+`GET /v1/usage?group_by=day` or `group_by=model`; amounts are integer
+micro-dollars. `WATCHTOWER_MARKUP_BPS` and
+`WATCHTOWER_PLATFORM_FEE_PER_STEP_MICROS` configure managed markup and the
+per-successful-model-step fee. Price rates are snapshotted per attempt, so
+editing a model price does not change historical accounting.
+
 Submit a plain run and poll it:
 
 ```sh
@@ -74,7 +98,11 @@ per tenant per 60-second token-bucket window. Tenants have a default maximum of
 `WATCHTOWER_SUBMISSION_RATE_WINDOW_S`. Compose runs one worker process by
 default; `WATCHTOWER_WORKER_CONCURRENCY` sets the Taskiq worker process count.
 
-The local Fake provider returns a deterministic plain-text answer. Tool-loop
+Run inputs can set `limits.max_cost_micros` to cap a run. Budget and credit
+reservations occur before each model dispatch; tool steps are not charged.
+Unknown provider outcomes keep estimated monthly exposure reserved, while
+failed calls release their credit hold. The local Fake provider returns a
+deterministic plain-text answer. Tool-loop
 and crash-recovery tests script the Fake provider and exercise an idempotent
 mock ticket endpoint; a Compose smoke check also exercises the live mock-tools
 service.
@@ -122,8 +150,7 @@ npm run dev
 
 Open the Vite URL printed by npm (normally `http://localhost:5173`). It proxies
 the API routes to `localhost:8000`, so no API CORS configuration is needed.
-See [frontend/README.md](frontend/README.md) for supported workflows and M1
-limitations. Admin and tenant credentials stay in browser memory and must be
+See [frontend/README.md](frontend/README.md) for supported workflows. Admin and tenant credentials stay in browser memory and must be
 entered again after a reload.
 
 ## Verify

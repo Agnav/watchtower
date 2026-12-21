@@ -30,6 +30,11 @@ class AgentVersionCreate(BaseModel):
             raise ValueError("tools must not contain duplicate names")
         if any(value <= 0 for value in self.limits.values()):
             raise ValueError("run limits must be positive")
+        max_output_tokens = self.model_policy.get("max_output_tokens")
+        if max_output_tokens is not None and (
+            type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 32_768
+        ):
+            raise ValueError("max_output_tokens must be a whole number from 1 to 32768")
         return self
 
 
