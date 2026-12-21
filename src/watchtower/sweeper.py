@@ -11,7 +11,11 @@ async def run_sweeper() -> None:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         while True:
-            await sweep_once(session_factory, redis_url=settings.redis_url)
+            await sweep_once(
+                session_factory,
+                redis_url=settings.redis_url,
+                payload_retention_days=settings.payload_retention_days,
+            )
             await asyncio.sleep(15)
     finally:
         await engine.dispose()

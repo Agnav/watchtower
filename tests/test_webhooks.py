@@ -12,6 +12,7 @@ from watchtower.config import Settings
 from watchtower.core.secrets import decrypt_secret
 from watchtower.db.models import Outbox, Run, WebhookDelivery
 from watchtower.engine.advance import advance
+from watchtower.engine.sweeper import sweep_once
 from watchtower.main import create_app
 from watchtower.providers.fake import FakeProvider
 from watchtower.webhooks import deliver_webhook_once
@@ -96,6 +97,30 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
         async with app.state.session_factory() as session:
             delivery = await session.get(WebhookDelivery, delivery.id)
         assert delivery is not None
+        async with app.state.session_factory() as session:
+            stale_events = (
+                await session.scalars(
+                    select(Outbox).where(
+                        Outbox.topic == "webhook",
+                        Outbox.payload["delivery_id"].as_string() == str(delivery.id),
+                    )
+                )
+            ).all()
+            for event in stale_events:
+                event.published_at = delivery.next_attempt_at
+            await session.commit()
+        swept = await sweep_once(
+            app.state.session_factory,
+            now=delivery.next_attempt_at,
+        )
+        async with app.state.session_factory() as session:
+            recovered_event = await session.scalar(
+                select(Outbox).where(
+                    Outbox.topic == "webhook",
+                    Outbox.payload["delivery_id"].as_string() == str(delivery.id),
+                    Outbox.published_at.is_(None),
+                )
+            )
         second = await deliver_webhook_once(
             delivery.id,
             app.state.session_factory,
@@ -119,6 +144,8 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
     assert run.traceparent is not None
     assert run.traceparent.startswith("00-11111111111111111111111111111111-")
     assert first == "retry"
+    assert swept.recovered == 0
+    assert recovered_event is not None
     assert second == "delivered"
     assert final_delivery is not None and final_delivery.status == "delivered"
     assert final_delivery.attempts == 2
@@ -126,7 +153,8 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
     assert (
         decrypt_secret(final_delivery.encrypted_secret, MASTER_KEY) == first_secret.json()["secret"]
     )
-    assert len(webhook_events) == 2
+    assert len(webhook_events) == 3
+    assert sum(event.published_at is None for event in webhook_events) == 1
     assert captured[0][0] == captured[1][0] == final_delivery.body
     assert captured[0][1]["x-watchtower-event-id"] == str(final_delivery.event_id)
     assert captured[1][1]["x-watchtower-event-id"] == str(final_delivery.event_id)

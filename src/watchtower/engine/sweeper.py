@@ -1,10 +1,10 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from watchtower.db.models import Outbox, Run, WebhookDelivery
+from watchtower.db.models import Outbox, Run, Step, WebhookDelivery
 from watchtower.observability.metrics import increment, set_gauge
 from watchtower.webhooks import record_terminal_delivery
 
@@ -13,6 +13,7 @@ from watchtower.webhooks import record_terminal_delivery
 class SweepResult:
     recovered: int
     deadline_failed: int
+    payloads_purged: int = 0
 
 
 async def sweep_once(
@@ -21,10 +22,12 @@ async def sweep_once(
     now: datetime | None = None,
     limit: int = 100,
     redis_url: str | None = None,
+    payload_retention_days: int = 30,
 ) -> SweepResult:
     current_time = now or datetime.now(UTC)
     recovered = 0
     deadline_failed = 0
+    payloads_purged = 0
 
     async with session_factory() as session:
         runs = (
@@ -126,6 +129,41 @@ async def sweep_once(
                     )
                 )
 
+        retention_cutoff = current_time - timedelta(days=payload_retention_days)
+        pending_delivery = exists(
+            select(WebhookDelivery.id).where(
+                WebhookDelivery.run_id == Run.id,
+                WebhookDelivery.status == "pending",
+            )
+        )
+        purgeable_runs = (
+            await session.scalars(
+                select(Run)
+                .where(
+                    Run.status.not_in(("queued", "running")),
+                    Run.payload_purged_at.is_(None),
+                    Run.updated_at <= retention_cutoff,
+                    ~pending_delivery,
+                    ~(
+                        Run.dead_lettered.is_(True)
+                        & Run.cancel_requested.is_(False)
+                        & (Run.deadline_at > current_time)
+                    ),
+                )
+                .order_by(Run.updated_at)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+        for run in purgeable_runs:
+            run.input = None
+            run.result = None
+            run.payload_purged_at = current_time
+            await session.execute(
+                update(Step).where(Step.run_id == run.id).values(request=None, response=None)
+            )
+            payloads_purged += 1
+
         if redis_url is not None:
             if recovered:
                 await increment(
@@ -144,4 +182,8 @@ async def sweep_once(
             await set_gauge(redis_url, "watchtower_outbox_lag_seconds", lag)
 
         await session.commit()
-    return SweepResult(recovered=recovered, deadline_failed=deadline_failed)
+    return SweepResult(
+        recovered=recovered,
+        deadline_failed=deadline_failed,
+        payloads_purged=payloads_purged,
+    )
