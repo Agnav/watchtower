@@ -18,11 +18,15 @@ from watchtower.api.provider_credentials import router as provider_credentials_r
 from watchtower.api.runs import router as runs_router
 from watchtower.api.tenants import router as tenants_router
 from watchtower.api.tools import router as tools_router
+from watchtower.api.webhook_deliveries import router as webhook_deliveries_router
+from watchtower.api.webhook_secrets import router as webhook_secrets_router
 from watchtower.config import Settings, settings
+from watchtower.observability.tracing import configure_tracing
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_tracing(app.state.settings.otel_exporter_otlp_endpoint)
     engine = create_async_engine(app.state.settings.database_url, pool_pre_ping=True)
     redis = Redis.from_url(
         app.state.settings.redis_url,
@@ -51,6 +55,8 @@ def create_app(config: Settings = settings) -> FastAPI:
     app.include_router(billing_router)
     app.include_router(dead_letters_router)
     app.include_router(provider_credentials_router)
+    app.include_router(webhook_secrets_router)
+    app.include_router(webhook_deliveries_router)
     app.include_router(agents_router)
     app.include_router(api_keys_router)
     app.include_router(runs_router)

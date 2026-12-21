@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str | None = None
     gemini_api_key: str | None = None
+    otel_exporter_otlp_endpoint: str | None = None
+    payload_retention_days: int = Field(default=30, ge=1, le=3650)
 
 
 settings = Settings()

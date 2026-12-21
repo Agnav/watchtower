@@ -1,7 +1,7 @@
 import asyncio
 import random
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -19,10 +19,14 @@ from watchtower.db.models import (
     Step,
     Tool,
 )
-from watchtower.engine.billing import reserve_attempt, settle_attempt
+from watchtower.engine.billing import Price, calculate_cost, reserve_attempt, settle_attempt
+from watchtower.observability.logging import log_event
+from watchtower.observability.metrics import increment, update_breaker_gauges
+from watchtower.observability.tracing import step_span
 from watchtower.providers.base import CompletionRequest, Provider, ProviderError
 from watchtower.providers.circuit_breaker import provider_circuit_breakers
 from watchtower.tools.executor import ToolExecutionConfig, ToolExecutionResult, execute_tool
+from watchtower.webhooks import record_terminal_delivery
 
 Clock = Callable[[], datetime]
 ProviderRegistry = Mapping[str, Provider]
@@ -57,6 +61,8 @@ async def _release_claim(
     run_id: UUID,
     claim_token: str,
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    settings: Settings,
 ) -> None:
     async with session_factory() as session:
         run = await session.scalar(
@@ -66,6 +72,13 @@ async def _release_claim(
             run.status = "cancelled" if run.cancel_requested else "queued"
             run.locked_by = None
             run.locked_until = None
+            if run.status == "cancelled":
+                await record_terminal_delivery(
+                    session,
+                    run,
+                    now=datetime.now(UTC),
+                    redis_url=settings.redis_url,
+                )
         await session.commit()
 
 
@@ -115,6 +128,7 @@ async def _persist_step(
     final: bool,
     session_factory: async_sessionmaker[AsyncSession],
     clock: Clock,
+    settings: Settings,
 ) -> bool:
     now = clock()
     async with session_factory() as session:
@@ -136,6 +150,17 @@ async def _persist_step(
         step.status = "completed"
         step.response = response
         step.finished_at = now
+        duration_s = (now - step.started_at).total_seconds() if step.started_at is not None else 0.0
+        await increment(
+            settings.redis_url,
+            "watchtower_step_duration_seconds",
+            {
+                "type": step.type,
+                "provider": step.provider or "tool",
+                "model": step.model or "",
+            },
+            duration_s,
+        )
         if attempt_id is not None:
             attempt = await session.scalar(
                 select(ModelAttempt).where(ModelAttempt.id == attempt_id).with_for_update()
@@ -150,6 +175,17 @@ async def _persist_step(
                     successful=True,
                     finished_at=now,
                 )
+                if attempt.provider_cost_micros is not None:
+                    await increment(
+                        settings.redis_url,
+                        "watchtower_cost_micros_total",
+                        {
+                            "provider": attempt.provider,
+                            "model": attempt.model,
+                            "key_source": attempt.key_source,
+                        },
+                        attempt.provider_cost_micros,
+                    )
                 if attempt.bound_exceeded:
                     run.status = "failed"
                     run.error = {
@@ -161,6 +197,9 @@ async def _persist_step(
                     step.finished_at = now
                     run.locked_by = None
                     run.locked_until = None
+                    await record_terminal_delivery(
+                        session, run, now=now, redis_url=settings.redis_url
+                    )
                     await session.commit()
                     return False
         run.step_count += 1
@@ -180,7 +219,20 @@ async def _persist_step(
                     available_at=now,
                 )
             )
+        if run.status in {"succeeded", "failed", "cancelled"}:
+            await record_terminal_delivery(session, run, now=now, redis_url=settings.redis_url)
         await session.commit()
+        log_event(
+            "step_completed",
+            run_id=str(run.id),
+            tenant_id=str(run.tenant_id),
+            trace_id=run.traceparent.split("-")[1] if run.traceparent else None,
+            step_index=step.step_index,
+            provider=step.provider or "tool",
+            model=step.model or "",
+            duration_s=duration_s,
+            status=step.status,
+        )
         return True
 
 
@@ -220,6 +272,11 @@ async def _persist_provider_failure(
         if run.cancel_requested:
             run.status = "cancelled"
         elif can_retry:
+            await increment(
+                settings.redis_url,
+                "watchtower_step_retries_total",
+                {"provider": step.provider or "unknown", "error_class": error.kind},
+            )
             ceiling = min(
                 settings.retry_cap_s,
                 settings.retry_base_s * (2 ** max(0, step.attempt - 1)),
@@ -250,6 +307,8 @@ async def _persist_provider_failure(
                     else "provider_auth_failed"
                 )
             run.error = {"code": error_code, "message": str(error)}
+        if run.status in {"failed", "cancelled"}:
+            await record_terminal_delivery(session, run, now=now, redis_url=settings.redis_url)
         run.locked_by = None
         run.locked_until = None
         if attempt_id is not None:
@@ -268,6 +327,18 @@ async def _persist_provider_failure(
                     finished_at=now,
                 )
         await session.commit()
+        log_event(
+            "model_attempt_failed",
+            run_id=str(run.id),
+            tenant_id=str(run.tenant_id),
+            trace_id=run.traceparent.split("-")[1] if run.traceparent else None,
+            step_index=step.step_index,
+            provider=step.provider or "unknown",
+            model=step.model or "",
+            attempt=step.attempt,
+            error_class=error.kind,
+            status=run.status,
+        )
 
 
 async def _check_dispatch_guards(
@@ -276,6 +347,7 @@ async def _check_dispatch_guards(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     clock: Clock,
+    settings: Settings,
 ) -> bool:
     now = clock()
     async with session_factory() as session:
@@ -308,6 +380,7 @@ async def _check_dispatch_guards(
             }
         else:
             return True
+        await record_terminal_delivery(session, run, now=now, redis_url=settings.redis_url)
         run.locked_by = None
         run.locked_until = None
         await session.commit()
@@ -357,6 +430,11 @@ async def _schedule_tool_retry(
                 payload={"run_id": str(run_id)},
                 available_at=retry_at,
             )
+        )
+        await increment(
+            settings.redis_url,
+            "watchtower_step_retries_total",
+            {"provider": "tool", "error_class": "transient"},
         )
         await session.commit()
     return True
@@ -471,6 +549,12 @@ async def _select_model_candidate(
             provider_name, model_name = identity
         else:
             provider_name, model_name = candidates[index + 1]
+        if (provider_name, model_name) != identity:
+            await increment(
+                settings.redis_url,
+                "watchtower_fallback_total",
+                {"from_model": last.model, "to_model": model_name},
+            )
 
     if not provider_circuit_breakers.allow(
         provider_name,
@@ -521,6 +605,7 @@ async def advance_one_step(
     execute = tool_executor or execute_tool
     claim_token = f"{worker_id}:{uuid4()}"
     now = clock()
+    fallback_from_model: str | None = None
     async with session_factory() as session:
         claim = (
             update(Run)
@@ -545,6 +630,7 @@ async def advance_one_step(
         tenant_id = run.tenant_id
         input_value = run.input
         snapshot = dict(run.config_snapshot)
+        traceparent = run.traceparent
         await session.commit()
 
     now = clock()
@@ -563,6 +649,7 @@ async def advance_one_step(
             claim_token,
             session_factory,
             clock=clock,
+            settings=active_settings,
         ):
             return False
         run = await session.scalar(
@@ -758,6 +845,9 @@ async def advance_one_step(
                 step.finished_at = now
                 run.locked_by = None
                 run.locked_until = None
+                await record_terminal_delivery(
+                    session, run, now=now, redis_url=active_settings.redis_url
+                )
                 await session.commit()
                 return False
             provider_name, model_name, tenant_provider_key = candidate
@@ -779,6 +869,18 @@ async def advance_one_step(
                 platform_fee_micros=active_settings.platform_fee_per_step_micros,
                 started_at=now,
             )
+            if attempt_record is not None and attempt_record.attempt > 1:
+                previous_attempt = await session.scalar(
+                    select(ModelAttempt)
+                    .where(
+                        ModelAttempt.step_id == step.id,
+                        ModelAttempt.attempt < attempt_record.attempt,
+                    )
+                    .order_by(ModelAttempt.attempt.desc())
+                    .limit(1)
+                )
+                if previous_attempt is not None and previous_attempt.model != model_name:
+                    fallback_from_model = previous_attempt.model
             if attempt_record is None:
                 provider_circuit_breakers.release_probe(
                     provider_name,
@@ -807,6 +909,9 @@ async def advance_one_step(
                 step.finished_at = now
                 run.locked_by = None
                 run.locked_until = None
+                await record_terminal_delivery(
+                    session, run, now=now, redis_url=active_settings.redis_url
+                )
                 await session.commit()
                 return False
         await session.commit()
@@ -833,18 +938,63 @@ async def advance_one_step(
                 tools=model_tools,
                 max_output_tokens=max_output_tokens,
             )
-            if tenant_provider_key is not None:
-                completion = await provider.complete(
-                    completion_request,
-                    api_key=tenant_provider_key,
+            with step_span(
+                traceparent,
+                action="model",
+                run_id=str(run_id),
+                tenant_id=str(tenant_id),
+                step_index=step_index,
+                provider=provider_name,
+                model=model_name,
+            ) as span:
+                span.set_attribute("watchtower.attempt", step.attempt)
+                span.set_attribute(
+                    "watchtower.key_source", str(snapshot.get("key_source", "platform"))
                 )
-            else:
-                completion = await provider.complete(completion_request)
+                if attempt_record is not None:
+                    span.set_attribute(
+                        "watchtower.budget_exposure_micros",
+                        attempt_record.budget_exposure_micros,
+                    )
+                if fallback_from_model is not None:
+                    span.set_attribute("watchtower.fallback_from_model", fallback_from_model)
+                if tenant_provider_key is not None:
+                    completion = await provider.complete(
+                        completion_request,
+                        api_key=tenant_provider_key,
+                    )
+                else:
+                    completion = await provider.complete(completion_request)
+                span.set_attribute("watchtower.tokens_in", completion.input_tokens)
+                span.set_attribute("watchtower.tokens_out", completion.output_tokens)
+                if attempt_record is not None:
+                    actual_cost = calculate_cost(
+                        input_tokens=completion.input_tokens,
+                        output_tokens=completion.output_tokens,
+                        price=Price(
+                            attempt_record.provider,
+                            attempt_record.model,
+                            attempt_record.input_micros_per_1k,
+                            attempt_record.output_micros_per_1k,
+                        ),
+                        key_source=attempt_record.key_source,
+                        markup_bps=attempt_record.markup_bps,
+                        platform_fee_micros=attempt_record.platform_fee_micros,
+                    )
+                    span.set_attribute(
+                        "watchtower.provider_cost_micros",
+                        actual_cost.provider_cost_micros,
+                    )
+                    span.set_attribute("watchtower.billed_micros", actual_cost.billed_micros)
             provider_circuit_breakers.success(
                 provider_name or "fake",
                 tenant_id=str(tenant_id)
                 if str(snapshot.get("key_source", "platform")) == "tenant"
                 else None,
+            )
+            await update_breaker_gauges(
+                active_settings.redis_url,
+                provider_circuit_breakers.snapshot(),
             )
             response_data: dict[str, Any] = {
                 "text": completion.text,
@@ -865,6 +1015,7 @@ async def advance_one_step(
                 final=not completion.tool_calls,
                 session_factory=session_factory,
                 clock=clock,
+                settings=active_settings,
             )
         else:
             call_name = str((pending_call or {}).get("name", ""))
@@ -885,13 +1036,24 @@ async def advance_one_step(
                     is_error=True,
                 )
             else:
-                tool_result = await execute(
-                    tools_by_name[call_name],
-                    call_arguments,
-                    run_id=run_id,
+                with step_span(
+                    traceparent,
+                    action="tool",
+                    run_id=str(run_id),
+                    tenant_id=str(tenant_id),
                     step_index=step_index,
-                    settings=active_settings,
-                )
+                    provider=None,
+                    model=None,
+                ) as span:
+                    tool_result = await execute(
+                        tools_by_name[call_name],
+                        call_arguments,
+                        run_id=run_id,
+                        step_index=step_index,
+                        settings=active_settings,
+                    )
+                    if tool_result.is_error:
+                        span.set_attribute("watchtower.error_class", tool_result.error_class or "")
             if tool_result.is_error and tool_result.error_class == "transient":
                 retry_scheduled = await _schedule_tool_retry(
                     run_id,
@@ -917,6 +1079,7 @@ async def advance_one_step(
                 final=False,
                 session_factory=session_factory,
                 clock=clock,
+                settings=active_settings,
             )
     except ProviderError as error:
         breaker_tenant_id = (
@@ -932,6 +1095,10 @@ async def advance_one_step(
                 provider_name or "fake",
                 tenant_id=breaker_tenant_id,
             )
+        await update_breaker_gauges(
+            active_settings.redis_url,
+            provider_circuit_breakers.snapshot(),
+        )
         await _persist_provider_failure(
             run_id,
             step_id,
@@ -944,7 +1111,12 @@ async def advance_one_step(
         )
         return False
     except asyncio.CancelledError:
-        await _release_claim(run_id, claim_token, session_factory)
+        await _release_claim(
+            run_id,
+            claim_token,
+            session_factory,
+            settings=active_settings,
+        )
         raise
     finally:
         heartbeat.cancel()

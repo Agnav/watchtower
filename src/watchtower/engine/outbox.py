@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from watchtower.db.models import Outbox, Run
 
 EnqueueAdvance = Callable[[str], Awaitable[None]]
+EnqueueWebhook = Callable[[str], Awaitable[None]]
 
 
 async def publish_pending(
@@ -16,6 +17,7 @@ async def publish_pending(
     *,
     now: datetime | None = None,
     limit: int = 100,
+    enqueue_webhook: EnqueueWebhook | None = None,
 ) -> int:
     current_time = now or datetime.now(UTC)
     published_count = 0
@@ -24,7 +26,9 @@ async def publish_pending(
             await session.scalars(
                 select(Outbox)
                 .where(
-                    Outbox.topic == "advance",
+                    Outbox.topic.in_(("advance", "webhook"))
+                    if enqueue_webhook is not None
+                    else Outbox.topic == "advance",
                     Outbox.published_at.is_(None),
                     Outbox.available_at <= current_time,
                 )
@@ -34,14 +38,23 @@ async def publish_pending(
             )
         ).all()
         for event in events:
-            run_id = event.payload.get("run_id")
-            if not isinstance(run_id, str):
+            if event.topic == "advance":
+                run_id = event.payload.get("run_id")
+                if not isinstance(run_id, str):
+                    continue
+                await enqueue_advance(run_id)
+            elif event.topic == "webhook" and enqueue_webhook is not None:
+                delivery_id = event.payload.get("delivery_id")
+                if not isinstance(delivery_id, str):
+                    continue
+                await enqueue_webhook(delivery_id)
+            else:
                 continue
-            await enqueue_advance(run_id)
             event.published_at = current_time
-            run = await session.get(Run, UUID(run_id))
-            if run is not None:
-                run.last_enqueued_at = current_time
+            if event.topic == "advance":
+                run = await session.get(Run, UUID(run_id))
+                if run is not None:
+                    run.last_enqueued_at = current_time
             published_count += 1
         await session.commit()
     return published_count

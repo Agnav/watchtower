@@ -6,7 +6,9 @@ from taskiq_redis import ListQueueBroker
 
 from watchtower.config import settings
 from watchtower.engine.advance import advance
+from watchtower.observability.tracing import configure_tracing
 from watchtower.providers.registry import build_provider_registry
+from watchtower.webhooks import deliver_webhook_once
 
 broker = ListQueueBroker(url=settings.redis_url, queue_name="watchtower")
 engine: AsyncEngine | None = None
@@ -18,6 +20,7 @@ worker_id = f"worker-{uuid4()}"
 @broker.on_event(TaskiqEvents.WORKER_STARTUP)
 async def start_worker(state) -> None:
     global engine, session_factory
+    configure_tracing(settings.otel_exporter_otlp_endpoint)
     engine = create_async_engine(settings.database_url, pool_pre_ping=True)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -43,7 +46,22 @@ async def advance_task(run_id: str) -> None:
     )
 
 
+@broker.task
+async def webhook_task(delivery_id: str) -> None:
+    if session_factory is None:
+        raise RuntimeError("Worker database resources have not started")
+    await deliver_webhook_once(
+        UUID(delivery_id),
+        session_factory,
+        settings=settings,
+    )
+
+
 async def enqueue_advance(run_id: str, delay_s: float = 0) -> None:
     if delay_s:
         raise NotImplementedError("Delayed jobs are implemented with retry scheduling")
     await advance_task.kiq(run_id)
+
+
+async def enqueue_webhook(delivery_id: str) -> None:
+    await webhook_task.kiq(delivery_id)

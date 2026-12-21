@@ -1,18 +1,31 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import select
 
 from watchtower.config import Settings
-from watchtower.db.models import LedgerEntry, ModelAttempt, Outbox, Run, Step, Tenant
+from watchtower.db.models import (
+    LedgerEntry,
+    ModelAttempt,
+    Outbox,
+    Run,
+    Step,
+    Tenant,
+    WebhookDelivery,
+)
 from watchtower.engine.advance import advance
 from watchtower.engine.billing import settle_attempt
 from watchtower.engine.outbox import publish_pending
 from watchtower.engine.sweeper import sweep_once
 from watchtower.main import create_app
+from watchtower.observability.tracing import configure_tracing
 from watchtower.providers.base import CompletionResponse
 from watchtower.providers.fake import FakeCrashProvider, FakeProvider, SimulatedWorkerCrash
 
@@ -393,6 +406,11 @@ async def test_fallback_chain_moves_to_next_model_after_primary_retries(
     migrate_database,
 ):
     await migrate_database(service_urls)
+    configure_tracing(None)
+    tracer_provider = trace.get_tracer_provider()
+    assert isinstance(tracer_provider, TracerProvider)
+    span_exporter = InMemorySpanExporter()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
     app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
     provider = FakeProvider(failure_at={1: "transient", 2: "transient"})
     now = [datetime.now(UTC)]
@@ -461,6 +479,16 @@ async def test_fallback_chain_moves_to_next_model_after_primary_retries(
     assert [attempt.model for attempt in attempts] == ["fake", "fake", "fake-fallback"]
     assert run is not None
     assert run.status == "succeeded"
+    fallback_spans = [
+        span
+        for span in span_exporter.get_finished_spans()
+        if span.attributes.get("watchtower.run_id") == str(run_id) and span.name == "step.model"
+    ]
+    fallback_span = next(
+        span for span in fallback_spans if "watchtower.fallback_from_model" in span.attributes
+    )
+    assert fallback_span.attributes["watchtower.fallback_from_model"] == "fake"
+    assert fallback_span.attributes["watchtower.attempt"] == 3
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -742,3 +770,116 @@ async def test_sweeper_recovers_lost_jobs_and_fails_expired_runs(service_urls, m
         assert expired_run.locked_by is None
         assert expired_run.error["code"] == "deadline_exceeded"
         assert pending_event is not None
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_sweeper_purges_only_expired_terminal_payloads(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    now = datetime.now(UTC)
+    old = now - timedelta(days=31)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            purge_id, _ = await create_run(client)
+            replay_id, _ = await create_run(client)
+            delivery_id, _ = await create_run(client)
+            expired_dead_letter_id, _ = await create_run(client)
+            active_id, _ = await create_run(client)
+
+        async with app.state.session_factory() as session:
+            purge_run = await session.get(Run, purge_id)
+            replay_run = await session.get(Run, replay_id)
+            delivery_run = await session.get(Run, delivery_id)
+            expired_dead_letter = await session.get(Run, expired_dead_letter_id)
+            active_run = await session.get(Run, active_id)
+            assert purge_run is not None
+            assert replay_run is not None
+            assert delivery_run is not None
+            assert expired_dead_letter is not None
+            assert active_run is not None
+            purge_run.status = "succeeded"
+            purge_run.result = {"answer": "private"}
+            purge_run.updated_at = old
+            session.add(
+                Step(
+                    run_id=purge_id,
+                    step_index=0,
+                    type="model",
+                    status="completed",
+                    request={"prompt": "private"},
+                    response={"text": "private"},
+                )
+            )
+            replay_run.status = "failed"
+            replay_run.dead_lettered = True
+            replay_run.deadline_at = now + timedelta(days=1)
+            replay_run.updated_at = old
+            expired_dead_letter.status = "failed"
+            expired_dead_letter.dead_lettered = True
+            expired_dead_letter.deadline_at = now - timedelta(seconds=1)
+            expired_dead_letter.result = {"answer": "expired replay payload"}
+            expired_dead_letter.updated_at = old
+            active_run.status = "running"
+            active_run.updated_at = old
+            delivery_run.status = "succeeded"
+            delivery_run.result = {"answer": "retain until delivery"}
+            delivery_run.updated_at = old
+            delivery_run.config_snapshot = {
+                **delivery_run.config_snapshot,
+                "webhook_url": "https://receiver.example/hook",
+            }
+            session.add(
+                WebhookDelivery(
+                    event_id=uuid4(),
+                    run_id=delivery_id,
+                    generation=1,
+                    url="https://receiver.example/hook",
+                    body=b'{"result":"retain"}',
+                    encrypted_secret=b"test",
+                    status="pending",
+                    attempts=0,
+                    next_attempt_at=now,
+                )
+            )
+            await session.commit()
+
+        swept = await sweep_once(
+            app.state.session_factory,
+            now=now,
+            payload_retention_days=30,
+        )
+        repeated = await sweep_once(
+            app.state.session_factory,
+            now=now,
+            payload_retention_days=30,
+        )
+
+        async with app.state.session_factory() as session:
+            purged = await session.get(Run, purge_id)
+            purged_step = await session.scalar(select(Step).where(Step.run_id == purge_id))
+            replay = await session.get(Run, replay_id)
+            delivery_run = await session.get(Run, delivery_id)
+            expired_dead_letter = await session.get(Run, expired_dead_letter_id)
+            active_run = await session.get(Run, active_id)
+
+        assert swept.payloads_purged == 2
+        assert repeated.payloads_purged == 0
+        assert purged is not None
+        assert purged.input is None
+        assert purged.result is None
+        assert purged.payload_purged_at == now
+        assert purged_step is not None
+        assert purged_step.request is None
+        assert purged_step.response is None
+        assert replay is not None and replay.input is not None
+        assert replay.dead_lettered is True
+        assert expired_dead_letter is not None
+        assert expired_dead_letter.result is None
+        assert expired_dead_letter.payload_purged_at == now
+        assert active_run is not None and active_run.input is not None
+        assert delivery_run is not None
+        assert delivery_run.result == {"answer": "retain until delivery"}
