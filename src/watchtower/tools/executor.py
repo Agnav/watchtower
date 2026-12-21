@@ -30,6 +30,7 @@ def _make_transport(settings: Settings) -> httpx.AsyncBaseTransport:
 class ToolExecutionResult:
     content: str
     is_error: bool = False
+    error_class: str | None = None
 
 
 @dataclass(frozen=True)
@@ -113,8 +114,23 @@ async def execute_tool(
                 return ToolExecutionResult(
                     content=content,
                     is_error=not 200 <= response.status_code < 300,
+                    error_class=(
+                        "transient"
+                        if response.status_code == 429 or response.status_code >= 500
+                        else "permanent"
+                        if not 200 <= response.status_code < 300
+                        else None
+                    ),
                 )
         except httpx.TimeoutException:
-            return ToolExecutionResult(content="Tool request timed out", is_error=True)
+            return ToolExecutionResult(
+                content="Tool request timed out",
+                is_error=True,
+                error_class="transient",
+            )
         except (httpx.HTTPError, ToolDestinationError):
-            return ToolExecutionResult(content="Tool request failed", is_error=True)
+            return ToolExecutionResult(
+                content="Tool request failed",
+                is_error=True,
+                error_class="transient",
+            )

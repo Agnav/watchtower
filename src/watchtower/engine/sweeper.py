@@ -30,6 +30,7 @@ async def sweep_once(
                 .where(
                     Run.status.in_(("queued", "running")),
                     or_(Run.locked_until.is_(None), Run.locked_until < current_time),
+                    or_(Run.next_attempt_at.is_(None), Run.next_attempt_at <= current_time),
                 )
                 .order_by(Run.created_at)
                 .limit(limit)

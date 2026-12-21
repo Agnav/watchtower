@@ -6,12 +6,12 @@ from taskiq_redis import ListQueueBroker
 
 from watchtower.config import settings
 from watchtower.engine.advance import advance
-from watchtower.providers.fake import FakeProvider
+from watchtower.providers.registry import build_provider_registry
 
 broker = ListQueueBroker(url=settings.redis_url, queue_name="watchtower")
 engine: AsyncEngine | None = None
 session_factory: async_sessionmaker | None = None
-provider_registry = {"fake": FakeProvider()}
+provider_registry = build_provider_registry(settings)
 worker_id = f"worker-{uuid4()}"
 
 

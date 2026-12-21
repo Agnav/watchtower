@@ -196,6 +196,88 @@ async def test_model_tool_loop_processes_calls_in_order(
 
 
 @pytest.mark.usefixtures("configured_env")
+async def test_transient_tool_error_retries_with_the_same_idempotency_key(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    provider = FakeProvider(
+        responses=[
+            CompletionResponse(
+                text=None,
+                tool_calls=[
+                    tool_call(
+                        "create_ticket",
+                        {"subject": "retry", "description": "same key"},
+                        call_id="retry-call",
+                    )
+                ],
+            ),
+            CompletionResponse(text="Ticket created"),
+        ]
+    )
+    now = [datetime.now(UTC)]
+    tool_keys: list[str] = []
+
+    async def flaky_tool(*args, **kwargs) -> ToolExecutionResult:
+        tool_keys.append(f"{kwargs['run_id']}:{kwargs['step_index']}")
+        if len(tool_keys) == 1:
+            return ToolExecutionResult("temporary failure", True, "transient")
+        return ToolExecutionResult("ticket created")
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            run_id, _ = await setup_run(client, tools=["create_ticket"])
+        assert (
+            await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="tool-retry-worker",
+                settings=app.state.settings,
+                clock=lambda: now[0],
+            )
+            is True
+        )
+        assert (
+            await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="tool-retry-worker",
+                settings=app.state.settings,
+                clock=lambda: now[0],
+                tool_executor=flaky_tool,
+            )
+            is True
+        )
+        async with app.state.session_factory() as session:
+            run = await session.get(Run, run_id)
+            tool_step = await session.scalar(
+                select(Step).where(Step.run_id == run_id, Step.type == "tool")
+            )
+        assert run is not None
+        assert tool_step is not None
+        assert tool_step.status == "retry_wait"
+        now[0] = run.next_attempt_at + timedelta(seconds=1)
+        assert (
+            await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="tool-retry-worker",
+                settings=app.state.settings,
+                clock=lambda: now[0],
+                tool_executor=flaky_tool,
+            )
+            is True
+        )
+
+    assert tool_keys[0] == tool_keys[1] == f"{run_id}:1"
+
+
+@pytest.mark.usefixtures("configured_env")
 async def test_unpermitted_model_tool_call_is_returned_as_an_error_without_dispatch(
     service_urls,
     migrate_database,

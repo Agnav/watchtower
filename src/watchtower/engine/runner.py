@@ -1,4 +1,5 @@
 import asyncio
+import random
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
@@ -8,9 +9,19 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from watchtower.config import Settings
-from watchtower.db.models import ModelAttempt, Outbox, Run, Step, Tool
+from watchtower.core.secrets import SecretConfigurationError, decrypt_secret
+from watchtower.db.models import (
+    ModelAttempt,
+    ModelPrice,
+    Outbox,
+    ProviderCredential,
+    Run,
+    Step,
+    Tool,
+)
 from watchtower.engine.billing import reserve_attempt, settle_attempt
 from watchtower.providers.base import CompletionRequest, Provider, ProviderError
+from watchtower.providers.circuit_breaker import provider_circuit_breakers
 from watchtower.tools.executor import ToolExecutionConfig, ToolExecutionResult, execute_tool
 
 Clock = Callable[[], datetime]
@@ -182,6 +193,7 @@ async def _persist_provider_failure(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     clock: Clock,
+    settings: Settings,
 ) -> None:
     now = clock()
     async with session_factory() as session:
@@ -202,9 +214,42 @@ async def _persist_provider_failure(
         step.status = "failed"
         step.error = {"class": error.kind, "message": str(error)}
         step.finished_at = now
-        run.status = "cancelled" if run.cancel_requested else "failed"
-        if not run.cancel_requested:
-            run.error = {"code": error.kind, "message": str(error)}
+        transient = error.kind in {"transient", "rate_limited"}
+        retry_limit = settings.max_model_attempts * (run.replay_count + 1)
+        can_retry = transient and step.attempt < retry_limit
+        if run.cancel_requested:
+            run.status = "cancelled"
+        elif can_retry:
+            ceiling = min(
+                settings.retry_cap_s,
+                settings.retry_base_s * (2 ** max(0, step.attempt - 1)),
+            )
+            delay = random.uniform(0, ceiling)
+            if error.retry_after is not None:
+                delay = max(delay, min(error.retry_after, settings.retry_cap_s))
+            retry_at = now + timedelta(seconds=delay)
+            step.status = "retry_wait"
+            run.status = "queued"
+            run.next_attempt_at = retry_at
+            session.add(
+                Outbox(
+                    topic="advance",
+                    payload={"run_id": str(run_id)},
+                    available_at=retry_at,
+                )
+            )
+        else:
+            run.status = "failed"
+            if transient:
+                run.dead_lettered = True
+            error_code = error.kind
+            if error.kind == "auth":
+                error_code = (
+                    "credential_invalid"
+                    if run.config_snapshot.get("key_source") == "tenant"
+                    else "provider_auth_failed"
+                )
+            run.error = {"code": error_code, "message": str(error)}
         run.locked_by = None
         run.locked_until = None
         if attempt_id is not None:
@@ -212,6 +257,7 @@ async def _persist_provider_failure(
                 select(ModelAttempt).where(ModelAttempt.id == attempt_id).with_for_update()
             )
             if attempt is not None:
+                attempt.error_class = error.kind
                 await settle_attempt(
                     session,
                     attempt=attempt,
@@ -268,6 +314,198 @@ async def _check_dispatch_guards(
         return False
 
 
+async def _schedule_tool_retry(
+    run_id: UUID,
+    step_id: UUID,
+    claim_token: str,
+    attempt_number: int,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    settings: Settings,
+    clock: Clock,
+) -> bool:
+    if attempt_number >= settings.max_tool_attempts:
+        return False
+    now = clock()
+    ceiling = min(
+        settings.retry_cap_s,
+        settings.retry_base_s * (2 ** max(0, attempt_number - 1)),
+    )
+    retry_at = now + timedelta(seconds=random.uniform(0, ceiling))
+    async with session_factory() as session:
+        run = await session.scalar(
+            select(Run)
+            .where(
+                Run.id == run_id,
+                Run.locked_by == claim_token,
+                Run.locked_until > now,
+            )
+            .with_for_update()
+        )
+        step = await session.scalar(select(Step).where(Step.id == step_id).with_for_update())
+        if run is None or step is None or step.status != "in_flight":
+            return False
+        step.status = "retry_wait"
+        step.finished_at = now
+        run.status = "queued"
+        run.next_attempt_at = retry_at
+        run.locked_by = None
+        run.locked_until = None
+        session.add(
+            Outbox(
+                topic="advance",
+                payload={"run_id": str(run_id)},
+                available_at=retry_at,
+            )
+        )
+        await session.commit()
+    return True
+
+
+async def _select_model_candidate(
+    session: AsyncSession,
+    *,
+    step: Step,
+    tenant_id: UUID,
+    policy: dict[str, Any],
+    messages: list[dict[str, object]],
+    key_source: str,
+    providers: ProviderRegistry,
+    settings: Settings,
+    breaker_tenant_id: str | None,
+) -> tuple[str, str, str | None] | None:
+    mode = str(policy.get("mode", "fixed"))
+    candidates: list[tuple[str, str]] = []
+    if mode == "fallback_chain":
+        configured = policy.get("models", [])
+        if isinstance(configured, list):
+            candidates = [
+                (str(item.get("provider", "fake")), str(item["model"]))
+                for item in configured
+                if isinstance(item, dict) and isinstance(item.get("model"), str)
+            ]
+    elif mode in {"tier", "auto"}:
+        tier = str(policy.get("tier", "balanced"))
+        if mode == "auto":
+            estimated_tokens = sum(
+                len(str(message.get("content", "")).encode()) for message in messages
+            )
+            tool_results = sum(message.get("role") == "tool" for message in messages)
+            threshold = int(policy.get("auto_cheap_max_input_tokens", 2_000))
+            tier = "cheap" if estimated_tokens <= threshold and tool_results < 2 else "balanced"
+        tier_prices = (
+            await session.scalars(
+                select(ModelPrice)
+                .where(ModelPrice.enabled.is_(True), ModelPrice.tier == tier)
+                .order_by(ModelPrice.priority, ModelPrice.provider, ModelPrice.model)
+            )
+        ).all()
+        remaining_prices = (
+            await session.scalars(
+                select(ModelPrice)
+                .where(ModelPrice.enabled.is_(True), ModelPrice.tier != tier)
+                .order_by(ModelPrice.priority, ModelPrice.provider, ModelPrice.model)
+            )
+        ).all()
+        candidates = [(price.provider, price.model) for price in [*tier_prices, *remaining_prices]]
+    else:
+        candidates = [
+            (
+                str(policy.get("provider", "fake")),
+                str(policy.get("model", "fake")),
+            )
+        ]
+    candidates = list(dict.fromkeys(candidates))
+    candidates = [
+        candidate
+        for candidate in candidates
+        if candidate[0] in providers
+        and provider_circuit_breakers.is_available(
+            candidate[0],
+            tenant_id=breaker_tenant_id,
+        )
+    ]
+    configured_prices = (
+        await session.execute(
+            select(ModelPrice.provider, ModelPrice.model).where(ModelPrice.enabled.is_(True))
+        )
+    ).all()
+    price_keys = {(provider_name, model_name) for provider_name, model_name in configured_prices}
+    candidates = [candidate for candidate in candidates if candidate in price_keys]
+    if key_source == "tenant":
+        credentials = (
+            await session.scalars(
+                select(ProviderCredential).where(
+                    ProviderCredential.tenant_id == tenant_id,
+                    ProviderCredential.revoked_at.is_(None),
+                )
+            )
+        ).all()
+        usable_providers = {credential.provider for credential in credentials}
+        candidates = [candidate for candidate in candidates if candidate[0] in usable_providers]
+    if not candidates:
+        return None
+
+    previous = (
+        await session.scalars(
+            select(ModelAttempt)
+            .where(ModelAttempt.step_id == step.id)
+            .order_by(ModelAttempt.attempt)
+        )
+    ).all()
+    if not previous:
+        provider_name, model_name = candidates[0]
+    else:
+        last = previous[-1]
+        identity = (last.provider, last.model)
+        index = candidates.index(identity) if identity in candidates else 0
+        same_attempts = sum((item.provider, item.model) == identity for item in previous)
+        primary_attempts = policy.get("primary_attempts", 2)
+        if type(primary_attempts) is not int:
+            primary_attempts = 2
+        primary_attempts = min(10, max(1, primary_attempts))
+        can_try_same = last.error_class is None or (
+            last.error_class in {"transient", "rate_limited"} and same_attempts < primary_attempts
+        )
+        if can_try_same or index + 1 >= len(candidates):
+            provider_name, model_name = identity
+        else:
+            provider_name, model_name = candidates[index + 1]
+
+    if not provider_circuit_breakers.allow(
+        provider_name,
+        tenant_id=breaker_tenant_id,
+    ):
+        remaining = [candidate for candidate in candidates if candidate[0] != provider_name]
+        if not remaining:
+            return None
+        provider_name, model_name = remaining[0]
+        if not provider_circuit_breakers.allow(
+            provider_name,
+            tenant_id=breaker_tenant_id,
+        ):
+            return None
+
+    api_key: str | None = None
+    if key_source == "tenant":
+        credential = await session.scalar(
+            select(ProviderCredential).where(
+                ProviderCredential.tenant_id == tenant_id,
+                ProviderCredential.provider == provider_name,
+                ProviderCredential.revoked_at.is_(None),
+            )
+        )
+        if credential is None:
+            return None
+        try:
+            api_key = decrypt_secret(credential.encrypted_secret, settings.master_key)
+        except (ValueError, UnicodeDecodeError, SecretConfigurationError) as error:
+            raise ProviderError(
+                "auth", "The tenant provider credential cannot be decrypted"
+            ) from error
+    return provider_name, model_name, api_key
+
+
 async def advance_one_step(
     run_id: UUID,
     session_factory: async_sessionmaker[AsyncSession],
@@ -290,11 +528,13 @@ async def advance_one_step(
                 Run.id == run_id,
                 Run.status.in_(("queued", "running")),
                 or_(Run.locked_until.is_(None), Run.locked_until < now),
+                or_(Run.next_attempt_at.is_(None), Run.next_attempt_at <= now),
             )
             .values(
                 status="running",
                 locked_by=claim_token,
                 locked_until=now + timedelta(seconds=lease_s),
+                next_attempt_at=None,
             )
             .returning(Run)
         )
@@ -442,7 +682,7 @@ async def advance_one_step(
             model_policy = snapshot.get("model_policy", {})
             if not isinstance(model_policy, dict):
                 model_policy = {}
-            provider_name = str(snapshot.get("provider", "fake"))
+            provider_name = str(model_policy.get("provider", snapshot.get("provider", "fake")))
             model_name = str(model_policy.get("model", "fake"))
             request_body: dict[str, object] = {
                 "messages": messages,
@@ -459,7 +699,7 @@ async def advance_one_step(
                 "tool_name": pending_call.get("name", ""),
                 "arguments": pending_call.get("arguments", {}),
             }
-
+        tenant_provider_key: str | None = None
         existing = await session.scalar(
             select(Step).where(Step.run_id == run_id, Step.step_index == step_index)
         )
@@ -490,10 +730,42 @@ async def advance_one_step(
         attempt_record: ModelAttempt | None = None
         if action == "model":
             policy = snapshot.get("model_policy", {})
+            if not isinstance(policy, dict):
+                policy = {}
+            key_source = str(snapshot.get("key_source", "platform"))
+            candidate = await _select_model_candidate(
+                session,
+                step=step,
+                tenant_id=tenant_id,
+                policy=policy,
+                messages=messages,
+                key_source=key_source,
+                providers=providers,
+                settings=active_settings,
+                breaker_tenant_id=str(tenant_id) if key_source == "tenant" else None,
+            )
+            if candidate is None:
+                run.status = "failed"
+                run.error = {
+                    "code": "no_usable_provider",
+                    "message": "No configured model and credential combination is available",
+                }
+                step.status = "failed"
+                step.error = {
+                    "class": "no_usable_provider",
+                    "message": str(run.error["message"]),
+                }
+                step.finished_at = now
+                run.locked_by = None
+                run.locked_until = None
+                await session.commit()
+                return False
+            provider_name, model_name, tenant_provider_key = candidate
+            step.provider = provider_name
+            step.model = model_name
             max_output_tokens = (
                 int(policy.get("max_output_tokens", 1024)) if isinstance(policy, dict) else 1024
             )
-            key_source = str(snapshot.get("key_source", "platform"))
             attempt_record, reserve_error = await reserve_attempt(
                 session,
                 run=run,
@@ -508,6 +780,10 @@ async def advance_one_step(
                 started_at=now,
             )
             if attempt_record is None:
+                provider_circuit_breakers.release_probe(
+                    provider_name,
+                    tenant_id=str(tenant_id) if key_source == "tenant" else None,
+                )
                 error_code = reserve_error or "budget_exceeded"
                 error_message = {
                     "pricing_unavailable": (
@@ -551,13 +827,24 @@ async def advance_one_step(
             max_output_tokens = (
                 int(policy.get("max_output_tokens", 1024)) if isinstance(policy, dict) else 1024
             )
-            completion = await provider.complete(
-                CompletionRequest(
-                    model=model_name or "fake",
-                    messages=messages,
-                    tools=model_tools,
-                    max_output_tokens=max_output_tokens,
+            completion_request = CompletionRequest(
+                model=model_name or "fake",
+                messages=messages,
+                tools=model_tools,
+                max_output_tokens=max_output_tokens,
+            )
+            if tenant_provider_key is not None:
+                completion = await provider.complete(
+                    completion_request,
+                    api_key=tenant_provider_key,
                 )
+            else:
+                completion = await provider.complete(completion_request)
+            provider_circuit_breakers.success(
+                provider_name or "fake",
+                tenant_id=str(tenant_id)
+                if str(snapshot.get("key_source", "platform")) == "tenant"
+                else None,
             )
             response_data: dict[str, Any] = {
                 "text": completion.text,
@@ -605,6 +892,18 @@ async def advance_one_step(
                     step_index=step_index,
                     settings=active_settings,
                 )
+            if tool_result.is_error and tool_result.error_class == "transient":
+                retry_scheduled = await _schedule_tool_retry(
+                    run_id,
+                    step_id,
+                    claim_token,
+                    step.attempt,
+                    session_factory,
+                    settings=active_settings,
+                    clock=clock,
+                )
+                if retry_scheduled:
+                    return True
             response_data = {
                 "content": tool_result.content,
                 "is_error": tool_result.is_error,
@@ -620,6 +919,19 @@ async def advance_one_step(
                 clock=clock,
             )
     except ProviderError as error:
+        breaker_tenant_id = (
+            str(tenant_id) if str(snapshot.get("key_source", "platform")) == "tenant" else None
+        )
+        if error.kind in {"transient", "rate_limited"}:
+            provider_circuit_breakers.transient_failure(
+                provider_name or "fake",
+                tenant_id=breaker_tenant_id,
+            )
+        else:
+            provider_circuit_breakers.release_probe(
+                provider_name or "fake",
+                tenant_id=breaker_tenant_id,
+            )
         await _persist_provider_failure(
             run_id,
             step_id,
@@ -628,6 +940,7 @@ async def advance_one_step(
             attempt_record.id if attempt_record else None,
             session_factory,
             clock=clock,
+            settings=active_settings,
         )
         return False
     except asyncio.CancelledError:
