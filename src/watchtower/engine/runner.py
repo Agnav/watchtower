@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from watchtower.config import Settings
 from watchtower.db.models import Outbox, Run, Step, Tool
 from watchtower.providers.base import CompletionRequest, Provider, ProviderError
-from watchtower.tools.executor import ToolExecutionResult, execute_tool
+from watchtower.tools.executor import ToolExecutionConfig, ToolExecutionResult, execute_tool
 
 Clock = Callable[[], datetime]
 ProviderRegistry = Mapping[str, Provider]
@@ -64,10 +64,13 @@ def _messages_from_steps(
     input_value: object,
     submission_mode: str,
     completed_steps: list[Step],
+    system_prompt: str | None = None,
 ) -> list[dict[str, object]]:
     from watchtower.engine.advance import normalize_input
 
     messages = normalize_input(input_value, submission_mode)
+    if system_prompt:
+        messages.insert(0, {"role": "system", "content": system_prompt})
     for step in completed_steps:
         response = step.response or {}
         if step.type == "model":
@@ -251,17 +254,55 @@ async def advance_one_step(
         if not isinstance(model_tool_names, list):
             model_tool_names = []
         allowed_names = [name for name in model_tool_names if isinstance(name, str)]
-        registered_tools = list(
-            (
+        snapshot_definitions = snapshot.get("tool_definitions", [])
+        if isinstance(snapshot_definitions, list) and snapshot_definitions:
+            definitions_by_name = {
+                definition["name"]: definition
+                for definition in snapshot_definitions
+                if isinstance(definition, dict) and isinstance(definition.get("name"), str)
+            }
+            credential_ids = [
+                UUID(str(definition["credential_ref"]))
+                for definition in definitions_by_name.values()
+                if isinstance(definition.get("credential_ref"), str)
+            ]
+            credential_rows = (
                 await session.scalars(
                     select(Tool).where(
                         Tool.tenant_id == tenant_id,
-                        Tool.name.in_(allowed_names),
+                        Tool.id.in_(credential_ids),
                     )
                 )
-            ).all()
-        )
-        tools_by_name = {tool.name: tool for tool in registered_tools}
+            ).all() if credential_ids else []
+            credentials_by_id = {
+                str(tool.id): tool.auth_secret_encrypted for tool in credential_rows
+            }
+            tools_by_name = {
+                name: ToolExecutionConfig(
+                    id=UUID(str(definition["id"])),
+                    name=name,
+                    description=str(definition.get("description", "")),
+                    url=str(definition.get("url", "")),
+                    input_schema=definition.get("input_schema", {}),
+                    auth_type=str(definition.get("auth_type", "none")),
+                    auth_secret_encrypted=credentials_by_id.get(str(definition.get("credential_ref"))),
+                    timeout_ms=int(definition.get("timeout_ms", 5000)),
+                )
+                for name, definition in definitions_by_name.items()
+            }
+        else:
+            registered_tools = list(
+                (
+                    await session.scalars(
+                        select(Tool).where(
+                            Tool.tenant_id == tenant_id,
+                            Tool.name.in_(allowed_names),
+                        )
+                    )
+                ).all()
+            )
+            tools_by_name = {tool.name: tool for tool in registered_tools}
+        registered_tools = list(tools_by_name.values())
 
         if pending_call is None:
             action = "model"
@@ -269,6 +310,9 @@ async def advance_one_step(
                 input_value,
                 str(snapshot.get("submission_mode", "input")),
                 completed_steps,
+                str(snapshot["system_prompt"])
+                if isinstance(snapshot.get("system_prompt"), str)
+                else None,
             )
             model_tools = [
                 {
