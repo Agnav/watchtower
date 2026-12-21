@@ -12,6 +12,7 @@ from watchtower.api.errors import ApiError, api_error_handler, validation_error_
 from watchtower.api.keys import router as api_keys_router
 from watchtower.api.runs import router as runs_router
 from watchtower.api.tenants import router as tenants_router
+from watchtower.api.tools import router as tools_router
 from watchtower.config import Settings, settings
 
 
@@ -38,6 +39,7 @@ def create_app(config: Settings = settings) -> FastAPI:
     app.include_router(tenants_router)
     app.include_router(api_keys_router)
     app.include_router(runs_router)
+    app.include_router(tools_router)
 
     @app.get("/healthz", include_in_schema=False)
     async def health() -> dict[str, str]:
