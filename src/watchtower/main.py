@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 
 from watchtower.api.errors import ApiError, api_error_handler, validation_error_handler
 from watchtower.api.keys import router as api_keys_router
+from watchtower.api.runs import router as runs_router
 from watchtower.api.tenants import router as tenants_router
 from watchtower.config import Settings, settings
 
@@ -36,6 +37,7 @@ def create_app(config: Settings = settings) -> FastAPI:
     app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.include_router(tenants_router)
     app.include_router(api_keys_router)
+    app.include_router(runs_router)
 
     @app.get("/healthz", include_in_schema=False)
     async def health() -> dict[str, str]:

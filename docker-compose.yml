@@ -29,6 +29,28 @@ services:
         condition: service_healthy
     restart: "no"
 
+  worker:
+    build: .
+    command: ["uv", "run", "--no-sync", "taskiq", "worker", "watchtower.worker:broker", "--workers", "1"]
+    environment:
+      WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
+      WATCHTOWER_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 60s
+
+  outbox-publisher:
+    build: .
+    command: ["uv", "run", "--no-sync", "python", "-m", "watchtower.outbox_publisher"]
+    environment:
+      WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
+      WATCHTOWER_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+
   postgres:
     image: postgres:16
     environment:

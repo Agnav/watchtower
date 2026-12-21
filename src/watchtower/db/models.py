@@ -79,6 +79,9 @@ class Run(Base):
     input: Mapped[object] = mapped_column(JSONB, nullable=False)
     result: Mapped[object | None] = mapped_column(JSONB)
     error: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    step_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    locked_by: Mapped[str | None] = mapped_column(String(128))
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -116,3 +119,26 @@ Index(
     Outbox.available_at,
     postgresql_where=Outbox.published_at.is_(None),
 )
+
+
+class Step(Base):
+    __tablename__ = "steps"
+    __table_args__ = (UniqueConstraint("run_id", "step_index", name="uq_steps_run_index"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    step_index: Mapped[int] = mapped_column(nullable=False)
+    type: Mapped[str] = mapped_column(String(16), nullable=False, default="model")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempt: Mapped[int] = mapped_column(nullable=False, default=0)
+    provider: Mapped[str | None] = mapped_column(String(64))
+    model: Mapped[str | None] = mapped_column(String(128))
+    request: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    response: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    error: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
