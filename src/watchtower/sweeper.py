@@ -1,0 +1,21 @@
+import asyncio
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from watchtower.config import settings
+from watchtower.engine.sweeper import sweep_once
+
+
+async def run_sweeper() -> None:
+    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        while True:
+            await sweep_once(session_factory)
+            await asyncio.sleep(15)
+    finally:
+        await engine.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_sweeper())

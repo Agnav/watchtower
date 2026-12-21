@@ -3,7 +3,7 @@ import os
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from watchtower.config import Settings
@@ -56,14 +56,24 @@ async def test_alembic_migrates_an_empty_database(service_urls):
     stdout, stderr = await process.communicate()
 
     assert process.returncode == 0, (stdout + stderr).decode()
+    check_process = await asyncio.create_subprocess_exec(
+        "uv",
+        "run",
+        "--no-sync",
+        "alembic",
+        "check",
+        env=environment,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    check_stdout, check_stderr = await check_process.communicate()
+    assert check_process.returncode == 0, (check_stdout + check_stderr).decode()
+
     engine = create_async_engine(service_urls["database_url"])
     async with engine.connect() as connection:
-        tenants_exists = await connection.scalar(
-            text("SELECT to_regclass('public.tenants') IS NOT NULL")
-        )
-        api_keys_exists = await connection.scalar(
-            text("SELECT to_regclass('public.api_keys') IS NOT NULL")
+        table_names = await connection.run_sync(
+            lambda sync_connection: inspect(sync_connection).get_table_names()
         )
     await engine.dispose()
-    assert tenants_exists
-    assert api_keys_exists
+    assert "tenants" in table_names
+    assert "api_keys" in table_names

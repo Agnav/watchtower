@@ -4,6 +4,9 @@ services:
     environment:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
+      WATCHTOWER_ADMIN_TOKEN: ${WATCHTOWER_ADMIN_TOKEN:-local-admin-token}
+      WATCHTOWER_LOCAL_DEMO: "true"
+      WATCHTOWER_MASTER_KEY: ${WATCHTOWER_MASTER_KEY:-}
     ports:
       - "8000:8000"
     depends_on:
@@ -27,6 +30,71 @@ services:
       redis:
         condition: service_healthy
     restart: "no"
+
+  worker:
+    build: .
+    command:
+      [
+        "uv",
+        "run",
+        "--no-sync",
+        "taskiq",
+        "worker",
+        "watchtower.worker:broker",
+        "--workers",
+        "1",
+        "--shutdown-timeout",
+        "60",
+        "--wait-tasks-timeout",
+        "60",
+      ]
+    environment:
+      WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
+      WATCHTOWER_REDIS_URL: redis://redis:6379/0
+      WATCHTOWER_LOCAL_DEMO: "true"
+      WATCHTOWER_MASTER_KEY: ${WATCHTOWER_MASTER_KEY:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mock-tools:
+        condition: service_healthy
+    stop_grace_period: 65s
+    restart: unless-stopped
+
+  outbox-publisher:
+    build: .
+    command: ["uv", "run", "--no-sync", "python", "-m", "watchtower.outbox_publisher"]
+    environment:
+      WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
+      WATCHTOWER_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  sweeper:
+    build: .
+    command: ["uv", "run", "--no-sync", "python", "-m", "watchtower.sweeper"]
+    environment:
+      WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
+      WATCHTOWER_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  mock-tools:
+    build: .
+    command: ["uv", "run", "--no-sync", "uvicorn", "watchtower.mock_tools:app", "--host", "0.0.0.0", "--port", "8081"]
+    expose:
+      - "8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz')"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
 
   postgres:
     image: postgres:16

@@ -1,0 +1,435 @@
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime, timedelta
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from watchtower.config import Settings
+from watchtower.db.models import Outbox, Run, Step, Tool
+from watchtower.providers.base import CompletionRequest, Provider, ProviderError
+from watchtower.tools.executor import ToolExecutionResult, execute_tool
+
+Clock = Callable[[], datetime]
+ProviderRegistry = Mapping[str, Provider]
+ToolExecutor = Callable[..., Awaitable[ToolExecutionResult]]
+
+
+async def _heartbeat(
+    run_id: UUID,
+    claim_token: str,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    lease_s: float,
+    clock: Clock,
+) -> None:
+    interval = max(lease_s / 3, 0.01)
+    while True:
+        await asyncio.sleep(interval)
+        async with session_factory() as session:
+            result = await session.execute(
+                update(Run)
+                .where(Run.id == run_id, Run.locked_by == claim_token)
+                .values(locked_until=clock() + timedelta(seconds=lease_s))
+                .returning(Run.id)
+            )
+            renewed = result.scalar_one_or_none()
+            await session.commit()
+        if renewed is None:
+            return
+
+
+async def _release_claim(
+    run_id: UUID,
+    claim_token: str,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        await session.execute(
+            update(Run)
+            .where(Run.id == run_id, Run.locked_by == claim_token)
+            .values(status="queued", locked_by=None, locked_until=None)
+        )
+        await session.commit()
+
+
+def _tool_calls(response: dict[str, Any]) -> list[dict[str, Any]]:
+    calls = response.get("tool_calls", [])
+    return [call for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+
+
+def _messages_from_steps(
+    input_value: object,
+    submission_mode: str,
+    completed_steps: list[Step],
+) -> list[dict[str, object]]:
+    from watchtower.engine.advance import normalize_input
+
+    messages = normalize_input(input_value, submission_mode)
+    for step in completed_steps:
+        response = step.response or {}
+        if step.type == "model":
+            message: dict[str, object] = {"role": "assistant", "content": response.get("text")}
+            calls = _tool_calls(response)
+            if calls:
+                message["tool_calls"] = calls
+            messages.append(message)
+        elif step.type == "tool":
+            request = step.request or {}
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": request.get("tool_call_id", ""),
+                    "content": response.get("content", ""),
+                }
+            )
+    return messages
+
+
+async def _persist_step(
+    run_id: UUID,
+    step_id: UUID,
+    claim_token: str,
+    response: dict[str, Any],
+    *,
+    final: bool,
+    session_factory: async_sessionmaker[AsyncSession],
+    clock: Clock,
+) -> bool:
+    now = clock()
+    async with session_factory() as session:
+        run = await session.scalar(
+            select(Run)
+            .where(
+                Run.id == run_id,
+                Run.locked_by == claim_token,
+                Run.locked_until > now,
+            )
+            .with_for_update()
+        )
+        if run is None:
+            return False
+        step = await session.scalar(select(Step).where(Step.id == step_id).with_for_update())
+        if step is None or step.status != "in_flight":
+            return False
+
+        step.status = "completed"
+        step.response = response
+        step.finished_at = now
+        run.step_count += 1
+        run.locked_by = None
+        run.locked_until = None
+        if final:
+            run.status = "succeeded"
+            run.result = response.get("text")
+        else:
+            run.status = "queued"
+            session.add(
+                Outbox(
+                    topic="advance",
+                    payload={"run_id": str(run_id)},
+                    available_at=now,
+                )
+            )
+        await session.commit()
+        return True
+
+
+async def _persist_provider_failure(
+    run_id: UUID,
+    step_id: UUID,
+    claim_token: str,
+    error: ProviderError,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    clock: Clock,
+) -> None:
+    now = clock()
+    async with session_factory() as session:
+        run = await session.scalar(
+            select(Run)
+            .where(
+                Run.id == run_id,
+                Run.locked_by == claim_token,
+                Run.locked_until > now,
+            )
+            .with_for_update()
+        )
+        if run is None:
+            return
+        step = await session.scalar(select(Step).where(Step.id == step_id).with_for_update())
+        if step is None:
+            return
+        step.status = "failed"
+        step.error = {"class": error.kind, "message": str(error)}
+        step.finished_at = now
+        run.status = "failed"
+        run.error = {"code": error.kind, "message": str(error)}
+        run.locked_by = None
+        run.locked_until = None
+        await session.commit()
+
+
+async def advance_one_step(
+    run_id: UUID,
+    session_factory: async_sessionmaker[AsyncSession],
+    providers: ProviderRegistry,
+    *,
+    worker_id: str,
+    clock: Clock,
+    lease_s: float,
+    settings: Settings | None,
+    tool_executor: ToolExecutor | None,
+) -> bool:
+    active_settings = settings or Settings()
+    execute = tool_executor or execute_tool
+    claim_token = f"{worker_id}:{uuid4()}"
+    now = clock()
+    async with session_factory() as session:
+        claim = (
+            update(Run)
+            .where(
+                Run.id == run_id,
+                Run.status.in_(("queued", "running")),
+                or_(Run.locked_until.is_(None), Run.locked_until < now),
+            )
+            .values(
+                status="running",
+                locked_by=claim_token,
+                locked_until=now + timedelta(seconds=lease_s),
+            )
+            .returning(Run)
+        )
+        run = (await session.execute(claim)).scalar_one_or_none()
+        if run is None:
+            return False
+        step_index = run.step_count
+        tenant_id = run.tenant_id
+        input_value = run.input
+        snapshot = dict(run.config_snapshot)
+        await session.commit()
+
+    now = clock()
+    async with session_factory() as session:
+        owned = await session.scalar(
+            select(Run.id).where(
+                Run.id == run_id,
+                Run.locked_by == claim_token,
+                Run.locked_until > now,
+            )
+        )
+        if owned is None:
+            return False
+
+        completed_steps = list(
+            (
+                await session.scalars(
+                    select(Step)
+                    .where(Step.run_id == run_id, Step.status == "completed")
+                    .order_by(Step.step_index)
+                )
+            ).all()
+        )
+        last_model = next(
+            (step for step in reversed(completed_steps) if step.type == "model"),
+            None,
+        )
+        pending_call: dict[str, Any] | None = None
+        if last_model is not None:
+            calls = _tool_calls(last_model.response or {})
+            tools_after_model = [
+                step
+                for step in completed_steps
+                if step.type == "tool" and step.step_index > last_model.step_index
+            ]
+            if len(tools_after_model) < len(calls):
+                pending_call = calls[len(tools_after_model)]
+
+        model_tool_names = snapshot.get("tools", [])
+        if not isinstance(model_tool_names, list):
+            model_tool_names = []
+        allowed_names = [name for name in model_tool_names if isinstance(name, str)]
+        registered_tools = list(
+            (
+                await session.scalars(
+                    select(Tool).where(
+                        Tool.tenant_id == tenant_id,
+                        Tool.name.in_(allowed_names),
+                    )
+                )
+            ).all()
+        )
+        tools_by_name = {tool.name: tool for tool in registered_tools}
+
+        if pending_call is None:
+            action = "model"
+            messages = _messages_from_steps(
+                input_value,
+                str(snapshot.get("submission_mode", "input")),
+                completed_steps,
+            )
+            model_tools = [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                }
+                for tool in sorted(registered_tools, key=lambda item: item.name)
+            ]
+            model_policy = snapshot.get("model_policy", {})
+            if not isinstance(model_policy, dict):
+                model_policy = {}
+            provider_name = str(snapshot.get("provider", "fake"))
+            model_name = str(model_policy.get("model", "fake"))
+            request_body: dict[str, object] = {
+                "messages": messages,
+                "tools": model_tools,
+            }
+        else:
+            action = "tool"
+            messages = []
+            model_tools = []
+            provider_name = None
+            model_name = None
+            request_body = {
+                "tool_call_id": pending_call.get("id", ""),
+                "tool_name": pending_call.get("name", ""),
+                "arguments": pending_call.get("arguments", {}),
+            }
+
+        existing = await session.scalar(
+            select(Step).where(Step.run_id == run_id, Step.step_index == step_index)
+        )
+        now = clock()
+        if existing is not None and existing.status == "completed":
+            return False
+        if existing is None:
+            step = Step(
+                id=uuid4(),
+                run_id=run_id,
+                step_index=step_index,
+                type=action,
+                status="in_flight",
+                attempt=1,
+                started_at=now,
+            )
+            session.add(step)
+        else:
+            step = existing
+            step.type = action
+            step.status = "in_flight"
+            step.attempt += 1
+            step.started_at = now
+        step.provider = provider_name
+        step.model = model_name
+        step.request = request_body
+        step_id = step.id
+        await session.commit()
+
+    heartbeat = asyncio.create_task(
+        _heartbeat(
+            run_id,
+            claim_token,
+            session_factory,
+            lease_s=lease_s,
+            clock=clock,
+        )
+    )
+    try:
+        if action == "model":
+            provider = providers[provider_name or "fake"]
+            policy = snapshot.get("model_policy", {})
+            max_output_tokens = (
+                int(policy.get("max_output_tokens", 1024))
+                if isinstance(policy, dict)
+                else 1024
+            )
+            completion = await provider.complete(
+                CompletionRequest(
+                    model=model_name or "fake",
+                    messages=messages,
+                    tools=model_tools,
+                    max_output_tokens=max_output_tokens,
+                )
+            )
+            response_data: dict[str, Any] = {
+                "text": completion.text,
+                "tool_calls": [
+                    {"id": call.id, "name": call.name, "arguments": call.arguments}
+                    for call in completion.tool_calls
+                ],
+                "input_tokens": completion.input_tokens,
+                "output_tokens": completion.output_tokens,
+                "finish_reason": completion.finish_reason,
+            }
+            completed = await _persist_step(
+                run_id,
+                step_id,
+                claim_token,
+                response_data,
+                final=not completion.tool_calls,
+                session_factory=session_factory,
+                clock=clock,
+            )
+        else:
+            call_name = str((pending_call or {}).get("name", ""))
+            call_arguments = (pending_call or {}).get("arguments", {})
+            if not isinstance(call_arguments, dict):
+                tool_result = ToolExecutionResult(
+                    content="Tool arguments must be a JSON object",
+                    is_error=True,
+                )
+            elif call_name not in allowed_names:
+                tool_result = ToolExecutionResult(
+                    content=f"Tool '{call_name}' is not permitted for this run",
+                    is_error=True,
+                )
+            elif call_name not in tools_by_name:
+                tool_result = ToolExecutionResult(
+                    content=f"Tool '{call_name}' is not registered for this tenant",
+                    is_error=True,
+                )
+            else:
+                tool_result = await execute(
+                    tools_by_name[call_name],
+                    call_arguments,
+                    run_id=run_id,
+                    step_index=step_index,
+                    settings=active_settings,
+                )
+            response_data = {
+                "content": tool_result.content,
+                "is_error": tool_result.is_error,
+            }
+            completed = await _persist_step(
+                run_id,
+                step_id,
+                claim_token,
+                response_data,
+                final=False,
+                session_factory=session_factory,
+                clock=clock,
+            )
+    except ProviderError as error:
+        await _persist_provider_failure(
+            run_id,
+            step_id,
+            claim_token,
+            error,
+            session_factory,
+            clock=clock,
+        )
+        return False
+    except asyncio.CancelledError:
+        await _release_claim(run_id, claim_token, session_factory)
+        raise
+    finally:
+        heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            pass
+
+    return completed

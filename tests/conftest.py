@@ -1,6 +1,11 @@
+import asyncio
+import os
+
 import pytest
 from testcontainers.postgres import PostgresContainer
 from testcontainers.redis import RedisContainer
+
+ADMIN_TOKEN = "test-admin-token"
 
 
 @pytest.fixture(scope="session")
@@ -18,3 +23,27 @@ def service_urls():
 def configured_env(service_urls, monkeypatch):
     monkeypatch.setenv("WATCHTOWER_DATABASE_URL", service_urls["database_url"])
     monkeypatch.setenv("WATCHTOWER_REDIS_URL", service_urls["redis_url"])
+
+
+@pytest.fixture
+def migrate_database():
+    async def migrate(service_urls: dict[str, str]) -> None:
+        environment = os.environ | {
+            "WATCHTOWER_DATABASE_URL": service_urls["database_url"],
+            "WATCHTOWER_REDIS_URL": service_urls["redis_url"],
+        }
+        process = await asyncio.create_subprocess_exec(
+            "uv",
+            "run",
+            "--no-sync",
+            "alembic",
+            "upgrade",
+            "head",
+            env=environment,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        assert process.returncode == 0, (stdout + stderr).decode()
+
+    return migrate

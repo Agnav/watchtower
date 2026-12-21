@@ -112,7 +112,7 @@ What the **client developer** does once: registers tools, creates agents, sets b
 |---|---|
 | Language | Python 3.12+ |
 | API | FastAPI + Pydantic v2 + Uvicorn |
-| Database | PostgreSQL 16, SQLAlchemy 2.0 (async) + asyncpg, Alembic migrations. Use raw SQL for lease claims and ledger updates |
+| Database | PostgreSQL 16, SQLAlchemy 2.0 async ORM + asyncpg, Alembic migrations. Use SQLAlchemy ORM/expression APIs for all application data access, including atomic lease and ledger updates; do not write raw SQL strings |
 | Queue | Redis + **Taskiq** (async). Wrap it behind one function `enqueue_advance(run_id, delay_s=0)` so it can be swapped (Celery is the documented alternative) |
 | HTTP client | `httpx` (async) for providers, tools, webhooks |
 | Provider SDKs | `google-genai` (Gemini), `openai` (OpenAI-compatible via `base_url`), or raw `httpx`. All behind the `Provider` interface |
@@ -207,6 +207,7 @@ All endpoints are under `/v1`, authenticate with `Authorization: Bearer <api_key
 ### Tenants and keys
 - `POST /v1/admin/tenants`. **Admin token** (env `ADMIN_TOKEN`). Creates a tenant and returns the first API key **once**.
 - `POST /v1/api-keys` creates a key (shown once). `DELETE /v1/api-keys/{id}` revokes.
+- `GET /v1/api-keys` lists the tenant's key IDs, prefixes, and revocation state; full keys are never returned again.
 - `POST /v1/admin/tenants/{id}/topup` body `{ "amount_micros": 5000000 }` adds credits (writes a `topup` ledger entry).
 
 ### Provider credentials (BYOK)
@@ -290,11 +291,8 @@ Roles: `system | user | assistant | tool`. Assistant messages may contain `tool_
 ### 9.2 `advance(run_id)`: one step per invocation
 
 ```
-1. CLAIM (single conditional UPDATE, raw SQL):
-     UPDATE runs SET status='running', locked_by=:worker, locked_until=now()+:lease
-     WHERE id=:id AND status IN ('queued','running')
-       AND (locked_until IS NULL OR locked_until < now())
-     RETURNING *;
+1. CLAIM with one conditional SQLAlchemy ORM update expression, returning the claimed run.
+   Match the run ID and eligible state, and require an absent or expired lease.
    No row returned -> another worker owns it, or it is finished -> return.
 2. GUARDS: cancel_requested -> finalize 'cancelled' (release any reservation).
            now() > deadline_at -> finalize 'failed' (reason: deadline).
@@ -420,7 +418,8 @@ Tool steps incur no model cost; a platform fee applies only to model steps in v1
 
 **Reserve then settle (per model step):**
 1. **Reserve** (transaction): compute an estimate = worst case using estimated input tokens and `max_output_tokens`, plus markup and fee (BYOK: fee only). Execute
-   `UPDATE tenants SET balance_micros = balance_micros - :est WHERE id=:id AND balance_micros >= :est RETURNING balance_micros`.
+   Use a conditional SQLAlchemy ORM update expression to decrement the balance only when
+   `balance_micros >= est`, returning the updated balance. No row returned means insufficient funds.
    No row -> fail the step with `insufficient_balance`. Insert `reserve` ledger entry (unique per step).
    Also enforce per-run `max_cost_micros` (`spent_micros + est <= max`) and the tenant's monthly budget; on breach finalize the run `budget_exceeded`.
 2. Call the provider.

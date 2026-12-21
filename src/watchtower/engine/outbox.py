@@ -1,0 +1,47 @@
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from watchtower.db.models import Outbox, Run
+
+EnqueueAdvance = Callable[[str], Awaitable[None]]
+
+
+async def publish_pending(
+    session_factory: async_sessionmaker[AsyncSession],
+    enqueue_advance: EnqueueAdvance,
+    *,
+    now: datetime | None = None,
+    limit: int = 100,
+) -> int:
+    current_time = now or datetime.now(UTC)
+    published_count = 0
+    async with session_factory() as session:
+        events = (
+            await session.scalars(
+                select(Outbox)
+                .where(
+                    Outbox.topic == "advance",
+                    Outbox.published_at.is_(None),
+                    Outbox.available_at <= current_time,
+                )
+                .order_by(Outbox.id)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+        for event in events:
+            run_id = event.payload.get("run_id")
+            if not isinstance(run_id, str):
+                continue
+            await enqueue_advance(run_id)
+            event.published_at = current_time
+            run = await session.get(Run, UUID(run_id))
+            if run is not None:
+                run.last_enqueued_at = current_time
+            published_count += 1
+        await session.commit()
+    return published_count
