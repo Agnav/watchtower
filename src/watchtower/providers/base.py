@@ -36,4 +36,9 @@ class ProviderError(Exception):
 class Provider(Protocol):
     name: str
 
-    async def complete(self, request: CompletionRequest) -> CompletionResponse: ...
+    async def complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str | None = None,
+    ) -> CompletionResponse: ...

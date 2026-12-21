@@ -36,7 +36,12 @@ class FakeProvider:
         self.calls = 0
         self.requests: list[CompletionRequest] = []
 
-    async def complete(self, request: CompletionRequest) -> CompletionResponse:
+    async def complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str | None = None,
+    ) -> CompletionResponse:
         self.calls += 1
         self.requests.append(request)
         if self.latency_s:

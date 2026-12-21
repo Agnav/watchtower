@@ -15,6 +15,13 @@ class Settings(BaseSettings):
     submission_rate_window_s: int = Field(default=60, ge=1, le=86_400)
     markup_bps: int = Field(default=2_000, ge=0, le=100_000)
     platform_fee_per_step_micros: int = Field(default=1_000, ge=0, le=9_000_000_000_000_000)
+    max_model_attempts: int = Field(default=3, ge=1, le=10)
+    max_tool_attempts: int = Field(default=3, ge=1, le=10)
+    retry_base_s: float = Field(default=1, gt=0, le=60)
+    retry_cap_s: float = Field(default=30, gt=0, le=600)
+    openai_api_key: str | None = None
+    openai_base_url: str | None = None
+    gemini_api_key: str | None = None
 
 
 settings = Settings()

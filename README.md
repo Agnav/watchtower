@@ -138,6 +138,39 @@ token with `WATCHTOWER_MASTER_KEY` and never returns it from the API.
 Production tool URLs must use HTTPS. The only local HTTP exception is the
 exact Compose mock service URL above; redirects are not followed.
 
+## Providers, retries, and tenant keys
+
+The Fake provider remains enabled for local tests. For deployment-managed
+credentials, set `WATCHTOWER_OPENAI_API_KEY` with
+`WATCHTOWER_OPENAI_BASE_URL` for an OpenAI-compatible endpoint, and/or set
+`WATCHTOWER_GEMINI_API_KEY`. Only use compatible endpoints whose enforced
+output-token limits and token-usage reporting match the configured billing
+prices. These endpoints are trusted deployment configuration.
+
+Tenants can save a provider key with `PUT /v1/provider-credentials`:
+
+```sh
+curl -X PUT http://localhost:8000/v1/provider-credentials \
+  -H 'Authorization: Bearer <TENANT_API_KEY>' \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"gemini","api_key":"<TENANT_PROVIDER_KEY>"}'
+```
+
+The API returns provider and last-four metadata only. `GET` lists active
+credentials; `DELETE /v1/provider-credentials/{id}` revokes one. BYOK requests
+never fall back to deployment credentials. Keep `WATCHTOWER_MASTER_KEY`
+stable: changing it makes stored tool and provider credentials undecryptable.
+
+Run submissions accept a `model_policy` with `mode` set to `fixed`,
+`fallback_chain`, `tier`, or `auto`. Transient failures are retried with
+persisted jittered backoff (`WATCHTOWER_MAX_MODEL_ATTEMPTS`,
+`WATCHTOWER_RETRY_BASE_S`, and `WATCHTOWER_RETRY_CAP_S`); tool retries use
+`WATCHTOWER_MAX_TOOL_ATTEMPTS`. Provider circuit breakers are in-process per
+worker, so separate workers may make independent probe decisions.
+Administrators can inspect exhausted model retries at
+`GET /v1/admin/dead-letters` and replay one with an `Idempotency-Key` at
+`POST /v1/admin/dead-letters/{run_id}/replay`.
+
 ## Use the operator console
 
 Start the API stack as above, then run the React console from a second terminal:

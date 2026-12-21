@@ -144,6 +144,12 @@ class Run(Base):
         default=False,
         server_default="false",
     )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dead_lettered: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default="false"
+    )
+    replay_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    last_replay_key: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -259,6 +265,7 @@ class ModelAttempt(Base):
     billed_micros: Mapped[int | None] = mapped_column(BigInteger)
     usage_known: Mapped[bool] = mapped_column(nullable=False, default=False)
     bound_exceeded: Mapped[bool] = mapped_column(nullable=False, default=False)
+    error_class: Mapped[str | None] = mapped_column(String(32))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -293,6 +300,26 @@ class LedgerEntry(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class ProviderCredential(Base):
+    __tablename__ = "provider_credentials"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "provider", name="uq_provider_credentials_tenant_provider"),
+        Index("ix_provider_credentials_tenant", "tenant_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    encrypted_secret: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    key_last4: Mapped[str] = mapped_column(String(4), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Tool(Base):

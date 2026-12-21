@@ -10,9 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 
 from watchtower.api.agents import router as agents_router
 from watchtower.api.billing import router as billing_router
+from watchtower.api.dead_letters import router as dead_letters_router
 from watchtower.api.errors import ApiError, api_error_handler, validation_error_handler
 from watchtower.api.keys import router as api_keys_router
 from watchtower.api.middleware import RequestSizeLimitMiddleware
+from watchtower.api.provider_credentials import router as provider_credentials_router
 from watchtower.api.runs import router as runs_router
 from watchtower.api.tenants import router as tenants_router
 from watchtower.api.tools import router as tools_router
@@ -47,6 +49,8 @@ def create_app(config: Settings = settings) -> FastAPI:
     app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.include_router(tenants_router)
     app.include_router(billing_router)
+    app.include_router(dead_letters_router)
+    app.include_router(provider_credentials_router)
     app.include_router(agents_router)
     app.include_router(api_keys_router)
     app.include_router(runs_router)

@@ -85,17 +85,13 @@ async def test_advance_persists_a_fake_model_step_and_ignores_duplicate_job(
         assert usage.json()["items"][0]["period"] == "fake"
         assert usage.json()["items"][0]["provider_cost_micros"] == 3
         async with app.state.session_factory() as session:
-            steps = (
-                await session.scalars(select(Step).where(Step.run_id == run_id))
-            ).all()
+            steps = (await session.scalars(select(Step).where(Step.run_id == run_id))).all()
             run = await session.get(Run, run_id)
             attempt = await session.scalar(
                 select(ModelAttempt).where(ModelAttempt.run_id == run_id)
             )
             entries = (
-                await session.scalars(
-                    select(LedgerEntry).where(LedgerEntry.run_id == run_id)
-                )
+                await session.scalars(select(LedgerEntry).where(LedgerEntry.run_id == run_id))
             ).all()
             tenant = await session.get(Tenant, run.tenant_id if run else None)
             if attempt is not None:
@@ -110,9 +106,7 @@ async def test_advance_persists_a_fake_model_step_and_ignores_duplicate_job(
                 )
                 await session.commit()
                 replayed_entries = (
-                    await session.scalars(
-                        select(LedgerEntry).where(LedgerEntry.run_id == run_id)
-                    )
+                    await session.scalars(select(LedgerEntry).where(LedgerEntry.run_id == run_id))
                 ).all()
             else:
                 replayed_entries = []
@@ -232,9 +226,7 @@ async def test_concurrent_model_reservations_atomically_enforce_monthly_budget(
                     for index, run_id in enumerate(run_ids)
                 )
             )
-            states = [
-                await client.get(f"/v1/runs/{run_id}", headers=auth) for run_id in run_ids
-            ]
+            states = [await client.get(f"/v1/runs/{run_id}", headers=auth) for run_id in run_ids]
 
         assert provider.calls == 1, (
             outcomes,
@@ -246,6 +238,229 @@ async def test_concurrent_model_reservations_atomically_enforce_monthly_budget(
             response.json() for response in states if response.json()["status"] == "failed"
         )
         assert failed["error"]["code"] == "budget_exceeded"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_transient_provider_failure_schedules_persisted_retry(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    now = [datetime.now(UTC)]
+    provider = FakeProvider(failure_at={1: "transient"})
+    retry_settings = Settings(**service_urls, admin_token=ADMIN_TOKEN)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            run_id, auth = await create_run(client)
+        first = await advance(
+            run_id,
+            app.state.session_factory,
+            {"fake": provider},
+            worker_id="retry-worker",
+            clock=lambda: now[0],
+            settings=retry_settings,
+        )
+        async with app.state.session_factory() as session:
+            run = await session.get(Run, run_id)
+            step = await session.scalar(select(Step).where(Step.run_id == run_id))
+        assert first is False
+        assert run is not None
+        assert run.status == "queued"
+        assert run.dead_lettered is False
+        assert run.next_attempt_at is not None
+        assert step is not None
+        assert step.status == "retry_wait"
+
+        now[0] = run.next_attempt_at + timedelta(seconds=1)
+        retried = await advance(
+            run_id,
+            app.state.session_factory,
+            {"fake": provider},
+            worker_id="retry-worker",
+            clock=lambda: now[0],
+            settings=retry_settings,
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            state = await client.get(f"/v1/runs/{run_id}", headers=auth)
+
+    assert retried is True
+    assert provider.calls == 2
+    assert state.json()["status"] == "succeeded"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_permanent_provider_failure_does_not_schedule_retry(service_urls, migrate_database):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    provider = FakeProvider(failure_at={1: "permanent"})
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            run_id, _ = await create_run(client)
+        completed = await advance(
+            run_id,
+            app.state.session_factory,
+            {"fake": provider},
+            worker_id="permanent-error-worker",
+            settings=app.state.settings,
+        )
+        async with app.state.session_factory() as session:
+            run = await session.get(Run, run_id)
+
+    assert completed is False
+    assert provider.calls == 1
+    assert run is not None
+    assert run.status == "failed"
+    assert run.next_attempt_at is None
+    assert run.dead_lettered is False
+    assert run.error is not None
+    assert run.error["code"] == "permanent"
+
+
+@pytest.mark.usefixtures("configured_env")
+@pytest.mark.parametrize(
+    "model_policy",
+    [
+        {"mode": "tier", "tier": "cheap"},
+        {"mode": "auto", "auto_cheap_max_input_tokens": 2_000},
+    ],
+)
+async def test_tier_routing_selects_configured_model_price(
+    service_urls,
+    migrate_database,
+    model_policy,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    provider = FakeProvider()
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+            tenant = await client.post(
+                "/v1/admin/tenants",
+                headers=admin,
+                json={"name": "tier-routing"},
+            )
+            auth = {"Authorization": f"Bearer {tenant.json()['api_key']}"}
+            await client.post(
+                f"/v1/admin/tenants/{tenant.json()['tenant_id']}/top-ups",
+                headers=admin,
+                json={"amount_micros": 100_000, "reason": "tier routing test"},
+            )
+            price = await client.put(
+                "/v1/admin/model-prices",
+                headers=admin,
+                json={
+                    "provider": "fake",
+                    "model": "fake-cheap",
+                    "tier": "cheap",
+                    "priority": 0,
+                    "input_micros_per_1k": 100,
+                    "output_micros_per_1k": 200,
+                },
+            )
+            submission = await client.post(
+                "/v1/runs",
+                headers=auth,
+                json={
+                    "input": "hello",
+                    "model_policy": model_policy,
+                },
+            )
+            run_id = UUID(submission.json()["run_id"])
+        assert price.status_code == 200
+        completed = await advance(
+            run_id,
+            app.state.session_factory,
+            {"fake": provider},
+            worker_id="tier-routing-worker",
+            settings=app.state.settings,
+        )
+        async with app.state.session_factory() as session:
+            attempt = await session.scalar(
+                select(ModelAttempt).where(ModelAttempt.run_id == run_id)
+            )
+
+    assert completed is True
+    assert attempt is not None
+    assert attempt.provider == "fake"
+    assert attempt.model == "fake-cheap"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_fallback_chain_moves_to_next_model_after_primary_retries(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    provider = FakeProvider(failure_at={1: "transient", 2: "transient"})
+    now = [datetime.now(UTC)]
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+            tenant = await client.post(
+                "/v1/admin/tenants",
+                headers=admin,
+                json={"name": "fallback-routing"},
+            )
+            auth = {"Authorization": f"Bearer {tenant.json()['api_key']}"}
+            await client.post(
+                f"/v1/admin/tenants/{tenant.json()['tenant_id']}/top-ups",
+                headers=admin,
+                json={"amount_micros": 100_000, "reason": "fallback routing test"},
+            )
+            await client.put(
+                "/v1/admin/model-prices",
+                headers=admin,
+                json={
+                    "provider": "fake",
+                    "model": "fake-fallback",
+                    "input_micros_per_1k": 100,
+                    "output_micros_per_1k": 200,
+                },
+            )
+            submission = await client.post(
+                "/v1/runs",
+                headers=auth,
+                json={
+                    "input": "hello",
+                    "model_policy": {
+                        "mode": "fallback_chain",
+                        "models": [
+                            {"provider": "fake", "model": "fake"},
+                            {"provider": "fake", "model": "fake-fallback"},
+                        ],
+                        "primary_attempts": 2,
+                    },
+                },
+            )
+            run_id = UUID(submission.json()["run_id"])
+        for index in range(3):
+            await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id=f"fallback-worker-{index}",
+                settings=app.state.settings,
+                clock=lambda: now[0],
+            )
+            async with app.state.session_factory() as session:
+                run = await session.get(Run, run_id)
+                attempts = (
+                    await session.scalars(
+                        select(ModelAttempt)
+                        .where(ModelAttempt.run_id == run_id)
+                        .order_by(ModelAttempt.attempt)
+                    )
+                ).all()
+            if run is not None and run.next_attempt_at is not None:
+                now[0] = run.next_attempt_at + timedelta(seconds=1)
+
+    assert provider.calls == 3
+    assert [attempt.model for attempt in attempts] == ["fake", "fake", "fake-fallback"]
+    assert run is not None
+    assert run.status == "succeeded"
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -301,9 +516,7 @@ async def test_expired_in_flight_step_is_retried_without_duplicate_step(
         assert recovered is True
         assert provider.calls == 1
         async with app.state.session_factory() as session:
-            steps = (
-                await session.scalars(select(Step).where(Step.run_id == run_id))
-            ).all()
+            steps = (await session.scalars(select(Step).where(Step.run_id == run_id))).all()
             attempts = (
                 await session.scalars(
                     select(ModelAttempt)
@@ -337,9 +550,7 @@ async def test_worker_that_loses_lease_cannot_persist_provider_result(
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             run_id, _ = await create_run(client)
-        provider = LeaseExpiringProvider(
-            responses=[CompletionResponse(text="Too late")]
-        )
+        provider = LeaseExpiringProvider(responses=[CompletionResponse(text="Too late")])
 
         completed = await advance(
             run_id,
@@ -364,7 +575,7 @@ async def test_worker_that_loses_lease_cannot_persist_provider_result(
 @pytest.mark.usefixtures("configured_env")
 async def test_fake_provider_error_is_persisted_as_a_failed_step(service_urls, migrate_database):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN, max_model_attempts=1))
     provider = FakeProvider(failure_at={1: "transient"})
 
     async with app.router.lifespan_context(app):
@@ -376,6 +587,7 @@ async def test_fake_provider_error_is_persisted_as_a_failed_step(service_urls, m
             app.state.session_factory,
             {"fake": provider},
             worker_id="failing-worker",
+            settings=app.state.settings,
         )
 
         async with app.state.session_factory() as session:
@@ -385,9 +597,7 @@ async def test_fake_provider_error_is_persisted_as_a_failed_step(service_urls, m
                 select(ModelAttempt).where(ModelAttempt.run_id == run_id)
             )
             entries = (
-                await session.scalars(
-                    select(LedgerEntry).where(LedgerEntry.run_id == run_id)
-                )
+                await session.scalars(select(LedgerEntry).where(LedgerEntry.run_id == run_id))
             ).all()
             tenant = await session.get(Tenant, run.tenant_id if run else None)
 
@@ -424,9 +634,7 @@ async def test_outbox_publisher_enqueues_then_marks_event_published(service_urls
     async with app.router.lifespan_context(app):
         async with app.state.session_factory() as session:
             stale_events = (
-                await session.scalars(
-                    select(Outbox).where(Outbox.published_at.is_(None))
-                )
+                await session.scalars(select(Outbox).where(Outbox.published_at.is_(None)))
             ).all()
             for event in stale_events:
                 event.published_at = datetime.now(UTC)
@@ -506,9 +714,9 @@ async def test_sweeper_recovers_lost_jobs_and_fails_expired_runs(service_urls, m
             for event in (
                 await session.scalars(
                     select(Outbox).where(
-                        Outbox.payload["run_id"].as_string().in_(
-                            [str(lost_run_id), str(expired_run_id)]
-                        )
+                        Outbox.payload["run_id"]
+                        .as_string()
+                        .in_([str(lost_run_id), str(expired_run_id)])
                     )
                 )
             ).all():
