@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,6 +10,9 @@ class Settings(BaseSettings):
     admin_token: str | None = None
     master_key: str | None = None
     local_demo: bool = False
+    max_request_bytes: int = Field(default=1_048_576, ge=1024, le=16_777_216)
+    submission_rate_limit: int = Field(default=60, ge=1, le=100_000)
+    submission_rate_window_s: int = Field(default=60, ge=1, le=86_400)
 
 
 settings = Settings()

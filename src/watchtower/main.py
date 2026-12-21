@@ -8,8 +8,10 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
+from watchtower.api.agents import router as agents_router
 from watchtower.api.errors import ApiError, api_error_handler, validation_error_handler
 from watchtower.api.keys import router as api_keys_router
+from watchtower.api.middleware import RequestSizeLimitMiddleware
 from watchtower.api.runs import router as runs_router
 from watchtower.api.tenants import router as tenants_router
 from watchtower.api.tools import router as tools_router
@@ -19,7 +21,12 @@ from watchtower.config import Settings, settings
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = create_async_engine(app.state.settings.database_url, pool_pre_ping=True)
-    redis = Redis.from_url(app.state.settings.redis_url, decode_responses=True)
+    redis = Redis.from_url(
+        app.state.settings.redis_url,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     app.state.engine = engine
     app.state.redis = redis
@@ -34,9 +41,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app(config: Settings = settings) -> FastAPI:
     app = FastAPI(title="Watchtower", version="0.1.0", lifespan=lifespan)
     app.state.settings = config
+    app.add_middleware(RequestSizeLimitMiddleware, max_bytes=config.max_request_bytes)
     app.add_exception_handler(ApiError, api_error_handler)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.include_router(tenants_router)
+    app.include_router(agents_router)
     app.include_router(api_keys_router)
     app.include_router(runs_router)
     app.include_router(tools_router)

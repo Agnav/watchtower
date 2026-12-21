@@ -29,11 +29,7 @@ async def sweep_once(
                 select(Run)
                 .where(
                     Run.status.in_(("queued", "running")),
-                    or_(
-                        Run.deadline_at <= current_time,
-                        Run.locked_until.is_(None),
-                        Run.locked_until < current_time,
-                    ),
+                    or_(Run.locked_until.is_(None), Run.locked_until < current_time),
                 )
                 .order_by(Run.created_at)
                 .limit(limit)
@@ -42,6 +38,11 @@ async def sweep_once(
         ).all()
 
         for run in runs:
+            if run.cancel_requested:
+                run.status = "cancelled"
+                run.locked_by = None
+                run.locked_until = None
+                continue
             if run.deadline_at <= current_time:
                 run.status = "failed"
                 run.error = {

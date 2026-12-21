@@ -305,7 +305,7 @@ async def test_sweeper_recovers_lost_jobs_and_fails_expired_runs(service_urls, m
             lost_run.last_enqueued_at = now - timedelta(seconds=31)
             expired_run.status = "running"
             expired_run.locked_by = "old-worker:old-claim"
-            expired_run.locked_until = now + timedelta(minutes=1)
+            expired_run.locked_until = now - timedelta(seconds=1)
             expired_run.deadline_at = now - timedelta(seconds=1)
             for event in (
                 await session.scalars(

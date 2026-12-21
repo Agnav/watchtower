@@ -1,0 +1,246 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, update
+
+from watchtower.config import Settings
+from watchtower.db.models import Run, Step
+from watchtower.engine.advance import advance
+from watchtower.engine.sweeper import sweep_once
+from watchtower.main import create_app
+from watchtower.providers.base import CompletionRequest, CompletionResponse, ToolCall
+from watchtower.providers.fake import FakeProvider
+
+ADMIN_TOKEN = "test-admin-token"
+
+
+class PausingProvider:
+    name = "pausing"
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.finish = asyncio.Event()
+
+    async def complete(self, request: CompletionRequest) -> CompletionResponse:
+        self.started.set()
+        await self.finish.wait()
+        return CompletionResponse(text="finished after cancel request")
+
+
+async def create_tenant(client: AsyncClient, name: str) -> dict[str, str]:
+    response = await client.post(
+        "/v1/admin/tenants",
+        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+        json={"name": name},
+    )
+    return {"Authorization": f"Bearer {response.json()['api_key']}"}
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_cancel_queued_run_is_terminal_and_worker_does_not_execute(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            auth = await create_tenant(client, "cancel-queued")
+            submitted = await client.post("/v1/runs", headers=auth, json={"input": "hello"})
+            run_id = UUID(submitted.json()["run_id"])
+            cancelled = await client.post(f"/v1/runs/{run_id}/cancel", headers=auth)
+            repeated = await client.post(f"/v1/runs/{run_id}/cancel", headers=auth)
+            assert cancelled.json()["status"] == "cancelled"
+            assert repeated.json()["status"] == "cancelled"
+
+            provider = FakeProvider()
+            executed = await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="cancel-worker",
+            )
+            assert executed is False
+            assert provider.calls == 0
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_running_cancel_is_observed_after_current_provider_call(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            auth = await create_tenant(client, "cancel-active")
+            submitted = await client.post("/v1/runs", headers=auth, json={"input": "hello"})
+            run_id = UUID(submitted.json()["run_id"])
+
+            provider = PausingProvider()
+            task = asyncio.create_task(
+                advance(
+                    run_id,
+                    app.state.session_factory,
+                    {"fake": provider},
+                    worker_id="active-worker",
+                )
+            )
+            await provider.started.wait()
+            requested = await client.post(f"/v1/runs/{run_id}/cancel", headers=auth)
+            assert requested.json()["status"] == "running"
+            assert requested.json()["cancel_requested"] is True
+            provider.finish.set()
+            await task
+
+            state = await client.get(f"/v1/runs/{run_id}", headers=auth)
+            assert state.json()["status"] == "cancelled"
+            async with app.state.session_factory() as session:
+                step = await session.scalar(select(Step).where(Step.run_id == run_id))
+            assert step is not None
+            assert step.status == "completed"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_worker_enforces_step_limit_before_dispatching_next_step(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            auth = await create_tenant(client, "step-limit")
+            submitted = await client.post(
+                "/v1/runs",
+                headers=auth,
+                json={"input": "hello", "limits": {"max_steps": 1}},
+            )
+            run_id = UUID(submitted.json()["run_id"])
+            provider = FakeProvider(
+                responses=[
+                    CompletionResponse(
+                        text=None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call-1",
+                                name="lookup",
+                                arguments={"id": "x"},
+                            )
+                        ],
+                    )
+                ]
+            )
+            await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="limit-worker",
+            )
+            await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="limit-worker",
+            )
+            result = await client.get(f"/v1/runs/{run_id}", headers=auth)
+            assert result.json()["status"] == "failed"
+            assert result.json()["error"]["code"] == "max_steps_exceeded"
+            assert provider.calls == 1
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_worker_checks_deadline_before_provider_dispatch(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            auth = await create_tenant(client, "deadline-guard")
+            submitted = await client.post("/v1/runs", headers=auth, json={"input": "hello"})
+            run_id = UUID(submitted.json()["run_id"])
+            async with app.state.session_factory() as session:
+                await session.execute(
+                    update(Run)
+                    .where(Run.id == run_id)
+                    .values(deadline_at=datetime.now(UTC) - timedelta(seconds=1))
+                )
+                await session.commit()
+            provider = FakeProvider()
+            await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="deadline-worker",
+            )
+            result = await client.get(f"/v1/runs/{run_id}", headers=auth)
+            assert result.json()["status"] == "failed"
+            assert result.json()["error"]["code"] == "deadline_exceeded"
+            assert provider.calls == 0
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_sweeper_cancels_cancel_requested_run_after_lease_expires(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            auth = await create_tenant(client, "cancel-recovery")
+            submitted = await client.post("/v1/runs", headers=auth, json={"input": "hello"})
+            run_id = UUID(submitted.json()["run_id"])
+            now = datetime.now(UTC)
+            async with app.state.session_factory() as session:
+                await session.execute(
+                    update(Run)
+                    .where(Run.id == run_id)
+                    .values(
+                        status="running",
+                        locked_by="lost-worker",
+                        locked_until=now - timedelta(seconds=1),
+                        cancel_requested=True,
+                    )
+                )
+                await session.commit()
+            swept = await sweep_once(app.state.session_factory, now=now)
+            assert swept.recovered == 0
+            result = await client.get(f"/v1/runs/{run_id}", headers=auth)
+            assert result.json()["status"] == "cancelled"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_sweeper_does_not_finalize_deadline_while_call_lease_is_active(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            auth = await create_tenant(client, "active-deadline")
+            submitted = await client.post("/v1/runs", headers=auth, json={"input": "hello"})
+            run_id = UUID(submitted.json()["run_id"])
+            now = datetime.now(UTC)
+            async with app.state.session_factory() as session:
+                await session.execute(
+                    update(Run)
+                    .where(Run.id == run_id)
+                    .values(
+                        status="running",
+                        locked_by="active-worker",
+                        locked_until=now + timedelta(seconds=30),
+                        deadline_at=now - timedelta(seconds=1),
+                    )
+                )
+                await session.commit()
+            swept = await sweep_once(app.state.session_factory, now=now)
+            assert swept.deadline_failed == 0
+            result = await client.get(f"/v1/runs/{run_id}", headers=auth)
+            assert result.json()["status"] == "running"

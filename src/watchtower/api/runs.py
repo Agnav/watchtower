@@ -1,17 +1,22 @@
+import base64
+import binascii
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from watchtower.api.agents import resolve_agent_version
 from watchtower.api.auth import AuthenticatedTenant, require_tenant
 from watchtower.api.errors import ApiError
+from watchtower.core.admission import consume_submission_token
 from watchtower.core.idempotency import canonical_request_hash
-from watchtower.db.models import Outbox, Run
+from watchtower.db.models import Agent, AgentVersion, Outbox, Run, Step, Tenant, Tool
 from watchtower.db.session import get_session
 
 router = APIRouter(prefix="/v1/runs", tags=["runs"])
@@ -26,6 +31,8 @@ class RunSubmission(BaseModel):
     model_policy: dict[str, JsonValue] = Field(default_factory=dict)
     limits: dict[str, int] = Field(default_factory=dict)
     key_source: Literal["platform", "tenant"] = "platform"
+    agent: str | None = Field(default=None, min_length=1, max_length=128)
+    agent_version: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def require_one_input_form(self) -> "RunSubmission":
@@ -35,6 +42,17 @@ class RunSubmission(BaseModel):
             raise ValueError("messages must contain at least one message")
         if any(limit <= 0 for limit in self.limits.values()):
             raise ValueError("run limits must be positive")
+        if self.agent is not None and (
+            self.messages is not None
+            or bool(self.tools)
+            or bool(self.model_policy)
+            or bool(self.limits)
+        ):
+            raise ValueError(
+                "saved-agent runs cannot override messages, tools, model_policy, or limits"
+            )
+        if self.agent_version is not None and self.agent is None:
+            raise ValueError("agent_version requires agent")
         return self
 
 
@@ -48,6 +66,195 @@ class RunStatus(BaseModel):
     status: str
     result: JsonValue | None
     error: dict[str, JsonValue] | None
+
+
+class RunListItem(BaseModel):
+    run_id: UUID
+    status: str
+    agent: str | None
+    agent_version: int | None
+    created_at: datetime
+
+
+class RunListResponse(BaseModel):
+    items: list[RunListItem]
+    next_cursor: str | None
+
+
+class StepInspection(BaseModel):
+    step_index: int
+    type: str
+    status: str
+    attempt: int
+    started_at: datetime | None
+    finished_at: datetime | None
+    error_code: str | None
+    error_message: str | None
+
+
+class RunCancellation(BaseModel):
+    run_id: UUID
+    status: str
+    cancel_requested: bool
+
+
+def _encode_cursor(created_at: datetime, run_id: UUID) -> str:
+    value = json.dumps([created_at.isoformat(), str(run_id)], separators=(",", ":"))
+    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        value = json.loads(raw)
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError
+        created_at = datetime.fromisoformat(value[0])
+        if created_at.tzinfo is None:
+            raise ValueError
+        return created_at, UUID(value[1])
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError, binascii.Error) as error:
+        raise ApiError(422, "invalid_cursor", "Run cursor is invalid") from error
+
+
+@router.get("", response_model=RunListResponse)
+async def list_runs(
+    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    agent: str | None = None,
+    cursor: str | None = None,
+    limit: int = 50,
+) -> RunListResponse:
+    if not 1 <= limit <= 100:
+        raise ApiError(422, "invalid_limit", "limit must be between 1 and 100")
+    filter_status = status_filter
+    if filter_status is not None and filter_status not in {
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+    }:
+        raise ApiError(422, "invalid_status", "status filter is not supported")
+
+    statement = (
+        select(Run, Agent.name, AgentVersion.version)
+        .outerjoin(AgentVersion, Run.agent_version_id == AgentVersion.id)
+        .outerjoin(Agent, AgentVersion.agent_id == Agent.id)
+        .where(Run.tenant_id == tenant.id)
+    )
+    if filter_status is not None:
+        statement = statement.where(Run.status == filter_status)
+    if agent is not None:
+        statement = statement.where(Agent.name == agent)
+    if cursor is not None:
+        created_at, run_id = _decode_cursor(cursor)
+        statement = statement.where(
+            or_(
+                Run.created_at < created_at,
+                and_(Run.created_at == created_at, Run.id < run_id),
+            )
+        )
+    rows = (
+        await session.execute(
+            statement.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit + 1)
+        )
+    ).all()
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = (
+        _encode_cursor(page[-1][0].created_at, page[-1][0].id)
+        if has_more and page
+        else None
+    )
+    return RunListResponse(
+        items=[
+            RunListItem(
+                run_id=run.id,
+                status=run.status,
+                agent=agent_name,
+                agent_version=version,
+                created_at=run.created_at,
+            )
+            for run, agent_name, version in page
+        ],
+        next_cursor=next_cursor,
+    )
+
+
+@router.get("/{run_id}/steps", response_model=list[StepInspection])
+async def list_run_steps(
+    run_id: UUID,
+    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[StepInspection]:
+    run = await session.scalar(
+        select(Run.id).where(Run.id == run_id, Run.tenant_id == tenant.id)
+    )
+    if run is None:
+        raise ApiError(404, "not_found", "Run not found")
+    steps = (
+        await session.scalars(
+            select(Step).where(Step.run_id == run_id).order_by(Step.step_index)
+        )
+    ).all()
+    return [
+        StepInspection(
+            step_index=step.step_index,
+            type=step.type,
+            status=step.status,
+            attempt=step.attempt,
+            started_at=step.started_at,
+            finished_at=step.finished_at,
+            error_code=(
+                str(step.error.get("class", step.error.get("code")))
+                if step.error and step.error.get("class", step.error.get("code")) is not None
+                else None
+            ),
+            error_message=(
+                "Step failed"
+                if step.error is not None
+                else None
+            ),
+        )
+        for step in steps
+    ]
+
+
+@router.post("/{run_id}/cancel", response_model=RunCancellation)
+async def cancel_run(
+    run_id: UUID,
+    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> RunCancellation:
+    now = datetime.now(UTC)
+    run = await session.scalar(
+        select(Run)
+        .where(Run.id == run_id, Run.tenant_id == tenant.id)
+        .with_for_update()
+    )
+    if run is None:
+        raise ApiError(404, "not_found", "Run not found")
+    if run.status not in {"queued", "running"}:
+        return RunCancellation(
+            run_id=run.id,
+            status=run.status,
+            cancel_requested=run.cancel_requested,
+        )
+    if run.status == "queued" or run.locked_until is None or run.locked_until < now:
+        run.status = "cancelled"
+        run.cancel_requested = True
+        run.locked_by = None
+        run.locked_until = None
+    else:
+        run.cancel_requested = True
+    await session.commit()
+    return RunCancellation(
+        run_id=run.id,
+        status=run.status,
+        cancel_requested=run.cancel_requested,
+    )
 
 
 @router.post("", response_model=RunAccepted, status_code=status.HTTP_202_ACCEPTED)
@@ -64,22 +271,148 @@ async def submit_run(
     key = idempotency_key or str(uuid4())
     request_data = body.model_dump(mode="json", exclude_none=True)
     request_hash = canonical_request_hash(request_data)
+    redis = request.app.state.redis
+    existing_run = await session.scalar(
+        select(Run).where(
+            Run.tenant_id == tenant.id,
+            Run.idempotency_key == key,
+        )
+    )
+    if existing_run is not None:
+        if existing_run.request_hash != request_hash:
+            raise ApiError(
+                409,
+                "idempotency_key_reuse",
+                "Idempotency key was used with a different request",
+            )
+        return Response(
+            content=RunAccepted(
+                run_id=existing_run.id,
+                status=existing_run.status,
+            ).model_dump_json(),
+            status_code=status.HTTP_202_ACCEPTED,
+            media_type="application/json",
+            headers={"Location": f"/v1/runs/{existing_run.id}"},
+        )
+
     run_id = uuid4()
-    input_value: JsonValue = body.input if body.input is not None else body.messages
-    config_snapshot: dict[str, object] = {
-        "submission_mode": "messages" if body.messages is not None else "input",
-        "tools": body.tools,
-        "model_policy": body.model_policy,
-        "limits": body.limits,
-        "key_source": body.key_source,
-    }
-    max_duration_s = body.limits.get("max_duration_s", 120)
+    agent_version: AgentVersion | None = None
+    if body.agent is not None:
+        agent_version, _ = await resolve_agent_version(
+            session,
+            tenant.id,
+            body.agent,
+            body.agent_version,
+        )
+        agent_config = dict(agent_version.config)
+        input_value: JsonValue = body.input
+        config_snapshot: dict[str, object] = {
+            **agent_config,
+            "submission_mode": "input",
+            "agent": body.agent,
+            "agent_version": agent_version.version,
+            "tools": agent_config.get("tools", []),
+        }
+    else:
+        input_value = body.input if body.input is not None else body.messages
+        tool_rows = (
+            await session.scalars(
+                select(Tool).where(Tool.tenant_id == tenant.id, Tool.name.in_(body.tools))
+            )
+        ).all() if body.tools else []
+        definitions = [
+            {
+                "id": str(tool.id),
+                "name": tool.name,
+                "description": tool.description,
+                "url": tool.url,
+                "input_schema": tool.input_schema,
+                "auth_type": tool.auth_type,
+                "credential_ref": str(tool.id) if tool.auth_type == "bearer" else None,
+                "timeout_ms": tool.timeout_ms,
+            }
+            for tool in tool_rows
+        ]
+        config_snapshot = {
+            "submission_mode": "messages" if body.messages is not None else "input",
+            "tools": body.tools,
+            "tool_definitions": definitions,
+            "model_policy": body.model_policy,
+            "limits": body.limits,
+            "key_source": body.key_source,
+        }
+    limits = config_snapshot.get("limits", {})
+    max_duration_s = limits.get("max_duration_s", 120) if isinstance(limits, dict) else 120
+    if not isinstance(max_duration_s, int) or max_duration_s <= 0:
+        raise ApiError(422, "invalid_run_limit", "max_duration_s must be a positive integer")
+
+    tenant_row = await session.scalar(
+        select(Tenant).where(Tenant.id == tenant.id).with_for_update()
+    )
+    if tenant_row is None:
+        raise ApiError(401, "unauthorized", "Tenant is no longer available")
+    existing_run = await session.scalar(
+        select(Run).where(Run.tenant_id == tenant.id, Run.idempotency_key == key)
+    )
+    if existing_run is not None:
+        if existing_run.request_hash != request_hash:
+            raise ApiError(
+                409,
+                "idempotency_key_reuse",
+                "Idempotency key was used with a different request",
+            )
+        return Response(
+            content=RunAccepted(
+                run_id=existing_run.id,
+                status=existing_run.status,
+            ).model_dump_json(),
+            status_code=status.HTTP_202_ACCEPTED,
+            media_type="application/json",
+            headers={"Location": f"/v1/runs/{existing_run.id}"},
+        )
+    active_count = await session.scalar(
+        select(func.count(Run.id)).where(
+            Run.tenant_id == tenant.id,
+            Run.status.in_(("queued", "running")),
+        )
+    )
+    if active_count is not None and active_count >= tenant_row.max_concurrent_runs:
+        raise ApiError(
+            429,
+            "active_run_limit",
+            "Tenant has reached its active run limit",
+            headers={"Retry-After": "1"},
+        )
+
+    app_settings = request.app.state.settings
+    try:
+        retry_after = await consume_submission_token(
+            redis,
+            tenant.id,
+            capacity=app_settings.submission_rate_limit,
+            window_s=app_settings.submission_rate_window_s,
+        )
+    except Exception as error:
+        await session.rollback()
+        raise ApiError(
+            503,
+            "admission_unavailable",
+            "Submission admission control is unavailable",
+        ) from error
+    if retry_after is not None:
+        raise ApiError(
+            429,
+            "submission_rate_limited",
+            "Tenant submission rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
 
     insert_run = (
         postgres_insert(Run)
         .values(
             id=run_id,
             tenant_id=tenant.id,
+            agent_version_id=agent_version.id if agent_version is not None else None,
             config_snapshot=config_snapshot,
             status="queued",
             idempotency_key=key,
@@ -110,10 +443,7 @@ async def submit_run(
         )
 
     existing_run = await session.scalar(
-        select(Run).where(
-            Run.tenant_id == tenant.id,
-            Run.idempotency_key == key,
-        )
+        select(Run).where(Run.tenant_id == tenant.id, Run.idempotency_key == key)
     )
     if existing_run is None:
         raise ApiError(409, "idempotency_conflict", "Could not resolve the idempotency key")

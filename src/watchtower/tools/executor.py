@@ -32,6 +32,18 @@ class ToolExecutionResult:
     is_error: bool = False
 
 
+@dataclass(frozen=True)
+class ToolExecutionConfig:
+    id: UUID
+    name: str
+    description: str
+    url: str
+    input_schema: dict[str, object]
+    auth_type: str
+    auth_secret_encrypted: bytes | None
+    timeout_ms: int
+
+
 async def _bounded_response_body(response: httpx.Response) -> tuple[str, bool]:
     body = bytearray()
     truncated = False
@@ -51,7 +63,7 @@ async def _bounded_response_body(response: httpx.Response) -> tuple[str, bool]:
 
 
 async def execute_tool(
-    tool: Tool,
+    tool: Tool | ToolExecutionConfig,
     arguments: dict[str, object],
     *,
     run_id: UUID,
