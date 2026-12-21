@@ -2,11 +2,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from watchtower.api.errors import ApiError, api_error_handler, validation_error_handler
+from watchtower.api.keys import router as api_keys_router
+from watchtower.api.tenants import router as tenants_router
 from watchtower.config import Settings, settings
 
 
@@ -26,6 +30,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app(config: Settings = settings) -> FastAPI:
     app = FastAPI(title="Watchtower", version="0.1.0", lifespan=lifespan)
     app.state.settings = config
+    app.add_exception_handler(ApiError, api_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
+    app.include_router(tenants_router)
+    app.include_router(api_keys_router)
 
     @app.get("/healthz", include_in_schema=False)
     async def health() -> dict[str, str]:

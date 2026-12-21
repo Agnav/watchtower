@@ -207,6 +207,7 @@ All endpoints are under `/v1`, authenticate with `Authorization: Bearer <api_key
 ### Tenants and keys
 - `POST /v1/admin/tenants`. **Admin token** (env `ADMIN_TOKEN`). Creates a tenant and returns the first API key **once**.
 - `POST /v1/api-keys` creates a key (shown once). `DELETE /v1/api-keys/{id}` revokes.
+- `GET /v1/api-keys` lists the tenant's key IDs, prefixes, and revocation state; full keys are never returned again.
 - `POST /v1/admin/tenants/{id}/topup` body `{ "amount_micros": 5000000 }` adds credits (writes a `topup` ledger entry).
 
 ### Provider credentials (BYOK)

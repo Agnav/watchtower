@@ -6,6 +6,7 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://watchtower:watchtower@localhost:5432/watchtower"
     redis_url: str = "redis://localhost:6379/0"
+    admin_token: str | None = None
 
 
 settings = Settings()

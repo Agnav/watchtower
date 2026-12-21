@@ -4,6 +4,7 @@ services:
     environment:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
+      WATCHTOWER_ADMIN_TOKEN: ${WATCHTOWER_ADMIN_TOKEN:-local-admin-token}
     ports:
       - "8000:8000"
     depends_on:
