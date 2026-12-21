@@ -5,8 +5,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from watchtower.api.errors import ApiError, api_error_handler, validation_error_handler
 from watchtower.api.keys import router as api_keys_router
@@ -18,8 +18,10 @@ from watchtower.config import Settings, settings
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = create_async_engine(app.state.settings.database_url, pool_pre_ping=True)
     redis = Redis.from_url(app.state.settings.redis_url, decode_responses=True)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
     app.state.engine = engine
     app.state.redis = redis
+    app.state.session_factory = session_factory
     try:
         yield
     finally:
@@ -45,7 +47,7 @@ def create_app(config: Settings = settings) -> FastAPI:
         redis: Redis = request.app.state.redis
         try:
             async with engine.connect() as connection:
-                await connection.execute(text("SELECT 1"))
+                await connection.execute(select(1))
             await redis.ping()
         except Exception:
             return JSONResponse(

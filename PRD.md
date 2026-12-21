@@ -16,6 +16,7 @@ Watchtower is an asynchronous HTTP service for backend engineers who already hav
 - **External calls can repeat.** A provider may process more than one attempt for the same logical step. Tool retries reuse the same idempotency key; duplicate external effects are possible unless the client deduplicates it. Watchtower settles each successful logical model step at most once. Webhook receivers must also deduplicate delivery.
 - **Budget checks happen before dispatch.** The run cap and optional tenant monthly cap cover the maximum modeled cost of the next provider attempt, including BYOK provider cost and the applicable Watchtower fees. Attempts of unknown cost continue to consume budget. The budget applies to calls Watchtower controls and supported pricing dimensions; it does not cap a provider invoice or usage outside Watchtower.
 - **Credit charges and budget usage are separate.** Managed credit charges include provider cost, markup, and the platform fee. BYOK credit charges include only the platform fee. Failed steps are not charged to tenant credits, but their provider usage or unresolved exposure still counts toward the budget.
+- **Persistence uses SQLAlchemy ORM.** Use SQLAlchemy 2.0 ORM and expression APIs for application reads and writes, including conditional lease claims and balance updates. Do not write raw SQL strings. Alembic schema migrations use Alembic operations.
 
 ## M1 — Local reliability demo
 

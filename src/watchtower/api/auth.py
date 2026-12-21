@@ -1,12 +1,16 @@
 import hashlib
 import hmac
 from dataclasses import dataclass
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import Request
-from sqlalchemy import text
+from fastapi import Depends, Request
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from watchtower.api.errors import ApiError
+from watchtower.db.models import ApiKey
+from watchtower.db.session import get_session
 
 KEY_PREFIX_LENGTH = 20
 
@@ -33,27 +37,25 @@ async def require_admin(request: Request) -> None:
         raise ApiError(401, "unauthorized", "Invalid admin credentials")
 
 
-async def require_tenant(request: Request) -> AuthenticatedTenant:
+async def require_tenant(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> AuthenticatedTenant:
     token = bearer_token(request)
     if token is None or not token.startswith("ag_live_"):
         raise ApiError(401, "unauthorized", "Invalid API key")
 
     prefix = token[:KEY_PREFIX_LENGTH]
     key_hash = hashlib.sha256(token.encode()).hexdigest()
-    async with request.app.state.engine.connect() as connection:
-        result = await connection.execute(
-            text(
-                """
-                SELECT id, tenant_id, key_hash
-                FROM api_keys
-                WHERE key_prefix = :key_prefix AND revoked_at IS NULL
-                """
-            ),
-            {"key_prefix": prefix},
+    result = await session.scalars(
+        select(ApiKey).where(
+            ApiKey.key_prefix == prefix,
+            ApiKey.revoked_at.is_(None),
         )
-        candidates = result.mappings().all()
+    )
+    candidates = result.all()
 
     for candidate in candidates:
-        if hmac.compare_digest(candidate["key_hash"], key_hash):
-            return AuthenticatedTenant(id=candidate["tenant_id"])
+        if hmac.compare_digest(candidate.key_hash, key_hash):
+            return AuthenticatedTenant(id=candidate.tenant_id)
     raise ApiError(401, "unauthorized", "Invalid API key")

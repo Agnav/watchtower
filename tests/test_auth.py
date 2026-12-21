@@ -4,10 +4,10 @@ import os
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import select
 
 from watchtower.config import Settings
+from watchtower.db.models import ApiKey
 from watchtower.main import create_app
 
 ADMIN_TOKEN = "test-admin-token"
@@ -82,13 +82,10 @@ async def test_tenant_api_keys_are_hashed_revocable_and_isolated(service_urls):
             additional_key = additional_key_response.json()
             assert additional_key["api_key"].startswith("ag_live_")
 
-            engine = create_async_engine(service_urls["database_url"])
-            async with engine.connect() as connection:
-                stored_hash = await connection.scalar(
-                    text("SELECT key_hash FROM api_keys WHERE id = :id"),
-                    {"id": additional_key["id"]},
+            async with app.state.session_factory() as session:
+                stored_hash = await session.scalar(
+                    select(ApiKey.key_hash).where(ApiKey.id == additional_key["id"])
                 )
-            await engine.dispose()
             assert stored_hash == hashlib.sha256(additional_key["api_key"].encode()).hexdigest()
             assert stored_hash != additional_key["api_key"]
 
