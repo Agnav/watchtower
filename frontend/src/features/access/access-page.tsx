@@ -40,6 +40,13 @@ type ApiKeyCreated = {
   api_key: string
 }
 
+type ProviderCredential = {
+  id: string
+  provider: string
+  key_last4: string
+  created_at: string
+}
+
 type OneTimeKey = { label: string; value: string }
 
 async function copyText(value: string) {
@@ -52,6 +59,10 @@ export function AccessPage() {
   const [tenantKeyInput, setTenantKeyInput] = useState('')
   const [adminToken, setAdminToken] = useState('')
   const [tenantName, setTenantName] = useState('')
+  const [providerName, setProviderName] = useState('gemini')
+  const [providerKey, setProviderKey] = useState('')
+  const [providerKeySaving, setProviderKeySaving] = useState(false)
+  const [providerKeyError, setProviderKeyError] = useState<unknown>(null)
   const [oneTimeKey, setOneTimeKey] = useState<OneTimeKey | null>(null)
   const [copyComplete, setCopyComplete] = useState(false)
   const [actionError, setActionError] = useState<unknown>(null)
@@ -60,6 +71,17 @@ export function AccessPage() {
     queryKey: ['tenant', 'api-keys'],
     queryFn: ({ signal }) =>
       apiRequest<ApiKeyMetadata[]>('/v1/api-keys', { signal }, tenantApiKey ?? undefined),
+    enabled: tenantApiKey !== null,
+  })
+
+  const providerCredentialsQuery = useQuery({
+    queryKey: ['tenant', 'provider-credentials'],
+    queryFn: ({ signal }) =>
+      apiRequest<ProviderCredential[]>(
+        '/v1/provider-credentials',
+        { signal },
+        tenantApiKey ?? undefined,
+      ),
     enabled: tenantApiKey !== null,
   })
 
@@ -111,6 +133,49 @@ export function AccessPage() {
   async function handleDisconnect() {
     await disconnectTenant()
     setOneTimeKey(null)
+    setProviderKey('')
+    setProviderKeyError(null)
+  }
+
+  async function handleStoreProviderKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const secret = providerKey.trim()
+    if (!secret) return
+    setProviderKey('')
+    setProviderKeyError(null)
+    setProviderKeySaving(true)
+    try {
+      await apiRequest<ProviderCredential>(
+        '/v1/provider-credentials',
+        {
+          method: 'PUT',
+          body: JSON.stringify({ provider: providerName, api_key: secret }),
+        },
+        tenantApiKey ?? undefined,
+      )
+      await queryClient.invalidateQueries({ queryKey: ['tenant', 'provider-credentials'] })
+    } catch (error) {
+      setProviderKeyError(error)
+    } finally {
+      setProviderKeySaving(false)
+    }
+  }
+
+  async function handleRevokeProviderKey(credentialId: string) {
+    setProviderKeyError(null)
+    if (!window.confirm('Revoke this provider key? Runs using it will no longer be able to use it.')) {
+      return
+    }
+    try {
+      await apiRequest<void>(
+        `/v1/provider-credentials/${encodeURIComponent(credentialId)}`,
+        { method: 'DELETE' },
+        tenantApiKey ?? undefined,
+      )
+      await queryClient.invalidateQueries({ queryKey: ['tenant', 'provider-credentials'] })
+    } catch (error) {
+      setProviderKeyError(error)
+    }
   }
 
   async function handleCreateTenant(event: FormEvent<HTMLFormElement>) {
@@ -390,6 +455,91 @@ export function AccessPage() {
           </CardContent>
         </Card>
       </div>
+      {tenantApiKey && (
+        <Card className="mt-5">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldCheck aria-hidden="true" className="size-4 text-blue-700" />
+              Provider keys
+            </CardTitle>
+            <CardDescription>
+              Store tenant-owned keys for BYOK runs. Full secrets are never shown after saving.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-5">
+            {providerKeyError ? <ApiErrorNotice error={providerKeyError} /> : null}
+            <form
+              className="grid gap-3 sm:grid-cols-[minmax(140px,0.7fr)_minmax(220px,1fr)_auto] sm:items-end"
+              onSubmit={handleStoreProviderKey}
+            >
+              <div className="space-y-1.5">
+                <Label htmlFor="provider-name">Provider</Label>
+                <select
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                  id="provider-name"
+                  onChange={(event) => setProviderName(event.target.value)}
+                  value={providerName}
+                >
+                  <option value="gemini">Gemini</option>
+                  <option value="openai_compat">OpenAI-compatible</option>
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="provider-api-key">Provider API key</Label>
+                <Input
+                  autoComplete="off"
+                  id="provider-api-key"
+                  onChange={(event) => setProviderKey(event.target.value)}
+                  placeholder="Enter provider key"
+                  type="password"
+                  value={providerKey}
+                />
+              </div>
+              <Button disabled={providerKeySaving || !providerKey.trim()} type="submit">
+                {providerKeySaving ? 'Saving…' : 'Save provider key'}
+              </Button>
+            </form>
+            {providerCredentialsQuery.isError && (
+              <ApiErrorNotice error={providerCredentialsQuery.error} />
+            )}
+            {providerCredentialsQuery.isPending ? (
+              <p className="py-3 text-sm text-slate-500">Loading provider keys…</p>
+            ) : providerCredentialsQuery.data?.length === 0 ? (
+              <p className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-sm text-slate-500">
+                No provider keys stored for this tenant.
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-200">
+                {providerCredentialsQuery.data?.map((credential) => (
+                  <li
+                    className="flex flex-wrap items-center justify-between gap-3 py-3"
+                    key={credential.id}
+                  >
+                    <div>
+                      <p className="font-medium text-sm text-slate-900">
+                        {credential.provider}
+                        <span className="ml-2 font-mono text-xs text-slate-500">
+                          ending in {credential.key_last4}
+                        </span>
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        Added {new Date(credential.created_at).toLocaleString()}
+                      </p>
+                    </div>
+                    <Button
+                      onClick={() => void handleRevokeProviderKey(credential.id)}
+                      size="sm"
+                      variant="outline"
+                    >
+                      Revoke
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </CardContent>
+        </Card>
+      )}
     </section>
   )
 }
