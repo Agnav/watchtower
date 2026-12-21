@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
+  Ban,
   Check,
   CircleDashed,
   Clock3,
@@ -37,18 +38,48 @@ type RunAccepted = {
 
 type RunStatus = {
   run_id: string
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
   result: unknown
   error: Record<string, unknown> | null
 }
 
+type RunListItem = {
+  run_id: string
+  status: string
+  agent: string | null
+  agent_version: number | null
+  created_at: string
+}
+
+type RunListResponse = {
+  items: RunListItem[]
+  next_cursor: string | null
+}
+
+type RunStep = {
+  step_index: number
+  type: string
+  status: string
+  attempt: number
+  started_at: string | null
+  finished_at: string | null
+  error_code: string | null
+  error_message: string | null
+}
+
+type AgentSummary = {
+  name: string
+  latest_version: number
+}
+
 type RunRequest = {
+  agent?: string
   input?: unknown
   messages?: Array<Record<string, unknown>>
-  tools: string[]
-  model_policy: Record<string, string | number>
-  limits: Record<string, number>
-  key_source: 'platform' | 'tenant'
+  tools?: string[]
+  model_policy?: Record<string, string | number>
+  limits?: Record<string, number>
+  key_source?: 'platform' | 'tenant'
 }
 
 const defaultMessages = JSON.stringify(
@@ -58,7 +89,7 @@ const defaultMessages = JSON.stringify(
 )
 
 function terminal(status: string | undefined) {
-  return status === 'succeeded' || status === 'failed'
+  return status === 'succeeded' || status === 'failed' || status === 'cancelled'
 }
 
 function StatusIcon({ status }: { status: string }) {
@@ -67,6 +98,9 @@ function StatusIcon({ status }: { status: string }) {
   }
   if (status === 'failed') {
     return <AlertCircle aria-hidden="true" className="size-4 text-rose-700" />
+  }
+  if (status === 'cancelled') {
+    return <Ban aria-hidden="true" className="size-4 text-slate-500" />
   }
   if (status === 'running') {
     return <LoaderCircle aria-hidden="true" className="size-4 animate-spin text-blue-700" />
@@ -86,6 +120,7 @@ function ResultValue({ value }: { value: unknown }) {
 }
 
 export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }) {
+  const queryClient = useQueryClient()
   const tenantApiKey = useConnectionStore((state) => state.tenantApiKey)
   const connectionId = useConnectionStore((state) => state.connectionId)
   const [inputMode, setInputMode] = useState<InputMode>('text')
@@ -97,10 +132,15 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
   const [maxOutputTokens, setMaxOutputTokens] = useState('1024')
   const [maxDuration, setMaxDuration] = useState('120')
   const [keySource, setKeySource] = useState<'platform' | 'tenant'>('platform')
+  const [selectedAgent, setSelectedAgent] = useState('__adhoc__')
   const [idempotencyKey, setIdempotencyKey] = useState('')
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [activeRunConnectionId, setActiveRunConnectionId] = useState<string | null>(null)
   const [inputError, setInputError] = useState<string | null>(null)
+  const [historyStatus, setHistoryStatus] = useState('')
+  const [historyAgent, setHistoryAgent] = useState('')
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null)
+  const [cancelRequestedRunId, setCancelRequestedRunId] = useState<string | null>(null)
   const visibleRunId = activeRunConnectionId === connectionId ? activeRunId : null
   const toolsForCurrentTenant =
     selectedToolsOwnerKey === connectionId ? selectedTools : []
@@ -109,6 +149,12 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
     queryKey: ['tenant', 'tools'],
     queryFn: ({ signal }) =>
       apiRequest<RegisteredTool[]>('/v1/tools', { signal }, tenantApiKey ?? undefined),
+    enabled: tenantApiKey !== null,
+  })
+  const agentsQuery = useQuery({
+    queryKey: ['tenant', 'agents'],
+    queryFn: ({ signal }) =>
+      apiRequest<AgentSummary[]>('/v1/agents', { signal }, tenantApiKey ?? undefined),
     enabled: tenantApiKey !== null,
   })
 
@@ -125,6 +171,32 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
       query.state.status === 'error' || terminal(query.state.data?.status) ? false : 1_500,
     refetchIntervalInBackground: true,
   })
+  const stepsQuery = useQuery({
+    queryKey: ['tenant', 'run-steps', visibleRunId],
+    queryFn: ({ signal }) =>
+      apiRequest<RunStep[]>(
+        `/v1/runs/${encodeURIComponent(visibleRunId ?? '')}/steps`,
+        { signal },
+        tenantApiKey ?? undefined,
+      ),
+    enabled: visibleRunId !== null && tenantApiKey !== null,
+    refetchInterval: terminal(runQuery.data?.status) ? false : 1_500,
+  })
+  const historyQuery = useQuery({
+    queryKey: ['tenant', 'runs', historyStatus, historyAgent, historyCursor],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ limit: '20' })
+      if (historyStatus) params.set('status', historyStatus)
+      if (historyAgent) params.set('agent', historyAgent)
+      if (historyCursor) params.set('cursor', historyCursor)
+      return apiRequest<RunListResponse>(
+        `/v1/runs?${params.toString()}`,
+        { signal },
+        tenantApiKey ?? undefined,
+      )
+    },
+    enabled: tenantApiKey !== null,
+  })
 
   const submitMutation = useMutation({
     mutationFn: (body: RunRequest) =>
@@ -140,6 +212,19 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
         tenantApiKey ?? undefined,
       ),
   })
+  const cancelMutation = useMutation({
+    mutationFn: (runId: string) =>
+      apiRequest<{ run_id: string; status: string; cancel_requested: boolean }>(
+        `/v1/runs/${encodeURIComponent(runId)}/cancel`,
+        { method: 'POST' },
+        tenantApiKey ?? undefined,
+      ),
+    onSuccess: async (result) => {
+      setCancelRequestedRunId(result.cancel_requested ? result.run_id : null)
+      await queryClient.invalidateQueries({ queryKey: ['tenant', 'run', result.run_id] })
+      await queryClient.invalidateQueries({ queryKey: ['tenant', 'runs'] })
+    },
+  })
 
   function toggleTool(name: string) {
     const currentTools = toolsForCurrentTenant
@@ -153,6 +238,14 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
 
   function buildRequest(): RunRequest | null {
     setInputError(null)
+    if (selectedAgent !== '__adhoc__') {
+      if (!textInput.trim()) {
+        setInputError('Enter a prompt before submitting.')
+        return null
+      }
+      return { agent: selectedAgent, input: textInput }
+    }
+
     let input: unknown
     let messages: Array<Record<string, unknown>> | undefined
 
@@ -221,6 +314,9 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
       submitMutation.reset()
       setActiveRunId(accepted.run_id)
       setActiveRunConnectionId(connectionId)
+      setCancelRequestedRunId(null)
+      setHistoryCursor(null)
+      await queryClient.invalidateQueries({ queryKey: ['tenant', 'runs'] })
     } catch {
       // The mutation's error is rendered inline, and the user's form remains intact.
     }
@@ -273,26 +369,53 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
             </CardHeader>
             <CardContent>
               <form className="space-y-5" onSubmit={handleSubmit}>
-                <fieldset className="space-y-2">
-                  <legend className="text-sm font-medium text-slate-900">Input format</legend>
-                  <div className="grid grid-cols-3 gap-2">
-                    {(['text', 'json', 'messages'] as const).map((mode) => (
-                      <button
-                        aria-pressed={inputMode === mode}
-                        className={`rounded-md border px-3 py-2 text-sm capitalize transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 ${
-                          inputMode === mode
-                            ? 'border-blue-300 bg-blue-50 font-medium text-blue-900'
-                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                        }`}
-                        key={mode}
-                        onClick={() => setInputMode(mode)}
-                        type="button"
-                      >
-                        {mode}
-                      </button>
+                <div className="space-y-1.5">
+                  <Label htmlFor="run-agent">Configuration</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                    id="run-agent"
+                    onChange={(event) => {
+                      setSelectedAgent(event.target.value)
+                      if (event.target.value !== '__adhoc__') setInputMode('text')
+                    }}
+                    value={selectedAgent}
+                  >
+                    <option value="__adhoc__">Ad hoc run</option>
+                    {agentsQuery.data?.map((agent) => (
+                      <option key={agent.name} value={agent.name}>
+                        {agent.name} · latest v{agent.latest_version}
+                      </option>
                     ))}
-                  </div>
-                </fieldset>
+                  </select>
+                  {selectedAgent !== '__adhoc__' && (
+                    <p className="text-xs text-slate-500">
+                      This run uses the latest published version. Its prompt, tools, and limits
+                      cannot be overridden here.
+                    </p>
+                  )}
+                </div>
+                {selectedAgent === '__adhoc__' && (
+                  <fieldset className="space-y-2">
+                    <legend className="text-sm font-medium text-slate-900">Input format</legend>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(['text', 'json', 'messages'] as const).map((mode) => (
+                        <button
+                          aria-pressed={inputMode === mode}
+                          className={`rounded-md border px-3 py-2 text-sm capitalize transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 ${
+                            inputMode === mode
+                              ? 'border-blue-300 bg-blue-50 font-medium text-blue-900'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                          key={mode}
+                          onClick={() => setInputMode(mode)}
+                          type="button"
+                        >
+                          {mode}
+                        </button>
+                      ))}
+                    </div>
+                  </fieldset>
+                )}
 
                 {inputMode === 'text' ? (
                   <div className="space-y-1.5">
@@ -320,118 +443,123 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
                   </div>
                 )}
 
-                <fieldset className="space-y-2">
-                  <legend className="text-sm font-medium text-slate-900">Allowed tools</legend>
-                  <p className="text-xs leading-relaxed text-slate-500">
-                    Tool calls execute in order. The M1 Fake provider returns scripted text and
-                    does not invoke tools from this console by itself.
-                  </p>
-                  {toolsQuery.isPending ? (
-                    <p className="text-xs text-slate-500">Loading tenant tools…</p>
-                  ) : toolsQuery.isError ? (
-                    <ApiErrorNotice error={toolsQuery.error} />
-                  ) : toolsQuery.data?.length ? (
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {toolsQuery.data.map((tool) => (
-                        <label
-                          className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 bg-white p-3 hover:border-slate-300"
-                          key={tool.id}
-                        >
-                          <input
-                            checked={toolsForCurrentTenant.includes(tool.name)}
-                            className="mt-0.5 accent-blue-700"
-                            onChange={() => toggleTool(tool.name)}
-                            type="checkbox"
-                          />
-                          <span className="min-w-0">
-                            <span className="block font-mono text-xs font-medium text-slate-900">
-                              {tool.name}
-                            </span>
-                            <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">
-                              {tool.description}
-                            </span>
-                          </span>
-                        </label>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="rounded-lg border border-dashed border-slate-300 px-3 py-3 text-xs text-slate-500">
-                      No tenant tools registered. You can still run the Fake provider without tools.
-                      <button
-                        className="ml-1 font-medium text-blue-800 underline underline-offset-2"
-                        onClick={() => navigate('tools')}
-                        type="button"
-                      >
-                        Register a tool
-                      </button>
+                {selectedAgent === '__adhoc__' && (
+                  <fieldset className="space-y-2">
+                    <legend className="text-sm font-medium text-slate-900">Allowed tools</legend>
+                    <p className="text-xs leading-relaxed text-slate-500">
+                      Tool calls execute in order. The M1 Fake provider returns scripted text and
+                      does not invoke tools from this console by itself.
                     </p>
-                  )}
-                </fieldset>
-
-                <details className="group rounded-lg border border-slate-200">
-                  <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium text-slate-800">
-                    Advanced run options
-                  </summary>
-                  <div className="grid gap-4 border-t border-slate-200 p-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="run-model">Model</Label>
-                      <Input
-                        id="run-model"
-                        onChange={(event) => setModel(event.target.value)}
-                        value={model}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="run-max-tokens">Max output tokens</Label>
-                      <Input
-                        id="run-max-tokens"
-                        max="32768"
-                        min="1"
-                        onChange={(event) => setMaxOutputTokens(event.target.value)}
-                        type="number"
-                        value={maxOutputTokens}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="run-duration">Max duration (seconds)</Label>
-                      <Input
-                        id="run-duration"
-                        max="86400"
-                        min="1"
-                        onChange={(event) => setMaxDuration(event.target.value)}
-                        type="number"
-                        value={maxDuration}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="run-key-source">Key source</Label>
-                      <select
-                        className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        id="run-key-source"
-                        onChange={(event) =>
-                          setKeySource(event.target.value as 'platform' | 'tenant')
-                        }
-                        value={keySource}
-                      >
-                        <option value="platform">Platform</option>
-                        <option value="tenant">Tenant</option>
-                      </select>
-                    </div>
-                    <div className="space-y-1.5 sm:col-span-2">
-                      <Label htmlFor="run-idempotency">Idempotency key (optional)</Label>
-                      <Input
-                        id="run-idempotency"
-                        maxLength={255}
-                        onChange={(event) => setIdempotencyKey(event.target.value)}
-                        placeholder="Leave empty to let the API generate one"
-                        value={idempotencyKey}
-                      />
-                      <p className="text-xs text-slate-500">
-                        Reusing this key with the same request returns the existing run.
+                    {toolsQuery.isPending ? (
+                      <p className="text-xs text-slate-500">Loading tenant tools…</p>
+                    ) : toolsQuery.isError ? (
+                      <ApiErrorNotice error={toolsQuery.error} />
+                    ) : toolsQuery.data?.length ? (
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {toolsQuery.data.map((tool) => (
+                          <label
+                            className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 bg-white p-3 hover:border-slate-300"
+                            key={tool.id}
+                          >
+                            <input
+                              checked={toolsForCurrentTenant.includes(tool.name)}
+                              className="mt-0.5 accent-blue-700"
+                              onChange={() => toggleTool(tool.name)}
+                              type="checkbox"
+                            />
+                            <span className="min-w-0">
+                              <span className="block font-mono text-xs font-medium text-slate-900">
+                                {tool.name}
+                              </span>
+                              <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">
+                                {tool.description}
+                              </span>
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="rounded-lg border border-dashed border-slate-300 px-3 py-3 text-xs text-slate-500">
+                        No tenant tools registered. You can still run the Fake provider without tools.
+                        <button
+                          className="ml-1 font-medium text-blue-800 underline underline-offset-2"
+                          onClick={() => navigate('tools')}
+                          type="button"
+                        >
+                          Register a tool
+                        </button>
                       </p>
+                    )}
+                  </fieldset>
+                )}
+
+                {selectedAgent === '__adhoc__' && (
+                  <details className="group rounded-lg border border-slate-200">
+                    <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium text-slate-800">
+                      Advanced run options
+                    </summary>
+                    <div className="grid gap-4 border-t border-slate-200 p-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="run-model">Model</Label>
+                        <Input
+                          id="run-model"
+                          onChange={(event) => setModel(event.target.value)}
+                          value={model}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="run-max-tokens">Max output tokens</Label>
+                        <Input
+                          id="run-max-tokens"
+                          max="32768"
+                          min="1"
+                          onChange={(event) => setMaxOutputTokens(event.target.value)}
+                          type="number"
+                          value={maxOutputTokens}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="run-duration">Max duration (seconds)</Label>
+                        <Input
+                          id="run-duration"
+                          max="86400"
+                          min="1"
+                          onChange={(event) => setMaxDuration(event.target.value)}
+                          type="number"
+                          value={maxDuration}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="run-key-source">Key source</Label>
+                        <select
+                          className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          id="run-key-source"
+                          onChange={(event) =>
+                            setKeySource(event.target.value as 'platform' | 'tenant')
+                          }
+                          value={keySource}
+                        >
+                          <option value="platform">Platform</option>
+                          <option value="tenant">Tenant</option>
+                        </select>
+                      </div>
                     </div>
-                  </div>
-                </details>
+                  </details>
+                )}
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="run-idempotency">Idempotency key (optional)</Label>
+                  <Input
+                    id="run-idempotency"
+                    maxLength={255}
+                    onChange={(event) => setIdempotencyKey(event.target.value)}
+                    placeholder="Leave empty to let the API generate one"
+                    value={idempotencyKey}
+                  />
+                  <p className="text-xs text-slate-500">
+                    Reusing this key with the same request returns the existing run.
+                  </p>
+                </div>
 
                 {inputError && (
                   <p className="text-sm text-rose-800" role="alert">
@@ -510,6 +638,31 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
                           <span className="text-xs text-slate-500">Updating automatically</span>
                         )}
                       </div>
+                      {!terminal(runQuery.data.status) && (
+                        <div className="space-y-2">
+                          <Button
+                            disabled={cancelMutation.isPending}
+                            onClick={() => cancelMutation.mutate(visibleRunId)}
+                            size="sm"
+                            variant="destructive"
+                          >
+                            {cancelMutation.isPending ? (
+                              <LoaderCircle aria-hidden="true" className="animate-spin" />
+                            ) : (
+                              <Ban aria-hidden="true" />
+                            )}
+                            Request cancellation
+                          </Button>
+                          {cancelRequestedRunId === visibleRunId && (
+                            <p className="text-xs text-amber-800" role="status">
+                              Cancellation requested. An in-flight call will finish first.
+                            </p>
+                          )}
+                          {cancelMutation.isError && (
+                            <ApiErrorNotice error={cancelMutation.error} />
+                          )}
+                        </div>
+                      )}
                       {runQuery.data.status === 'succeeded' && (
                         <div className="space-y-2">
                           <h2 className="text-sm font-medium text-slate-900">Result</h2>
@@ -526,6 +679,40 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
                           <ResultValue value={runQuery.data.error ?? { message: 'Run failed.' }} />
                         </div>
                       )}
+                      <div className="space-y-2 border-t border-slate-200 pt-4">
+                        <h2 className="text-sm font-medium text-slate-900">Execution steps</h2>
+                        {stepsQuery.isPending && (
+                          <p className="text-xs text-slate-500">Loading step history…</p>
+                        )}
+                        {stepsQuery.isError && <ApiErrorNotice error={stepsQuery.error} />}
+                        {stepsQuery.data?.length === 0 && (
+                          <p className="text-xs text-slate-500">No steps recorded yet.</p>
+                        )}
+                        {stepsQuery.data && stepsQuery.data.length > 0 && (
+                          <ol className="space-y-2">
+                            {stepsQuery.data.map((step) => (
+                              <li
+                                className="rounded-lg border border-slate-200 bg-white p-3"
+                                key={step.step_index}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-mono text-xs font-medium text-slate-800">
+                                    Step {step.step_index} · {step.type}
+                                  </span>
+                                  <span className="text-xs capitalize text-slate-600">
+                                    {step.status} · attempt {step.attempt}
+                                  </span>
+                                </div>
+                                {step.error_code && (
+                                  <p className="mt-2 text-xs text-rose-800">
+                                    {step.error_code}: {step.error_message}
+                                  </p>
+                                )}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
                     </>
                   )}
                 </div>
@@ -533,6 +720,138 @@ export function RunsPage({ navigate }: { navigate: (page: ConsolePage) => void }
             </CardContent>
           </Card>
         </div>
+      )}
+      {tenantApiKey && (
+        <Card className="mt-5">
+          <CardHeader className="flex flex-wrap items-start justify-between gap-4 sm:flex-row sm:items-end">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <CircleDashed aria-hidden="true" className="size-4 text-blue-700" />
+                Run history
+              </CardTitle>
+              <CardDescription className="mt-1">
+                Browse this tenant’s runs and open any run to inspect its status and steps.
+              </CardDescription>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Label className="sr-only" htmlFor="history-status">
+                Filter runs by status
+              </Label>
+              <select
+                className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+                id="history-status"
+                onChange={(event) => {
+                  setHistoryStatus(event.target.value)
+                  setHistoryCursor(null)
+                }}
+                value={historyStatus}
+              >
+                <option value="">All statuses</option>
+                <option value="queued">Queued</option>
+                <option value="running">Running</option>
+                <option value="succeeded">Succeeded</option>
+                <option value="failed">Failed</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+              <Label className="sr-only" htmlFor="history-agent">
+                Filter runs by agent
+              </Label>
+              <select
+                className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+                id="history-agent"
+                onChange={(event) => {
+                  setHistoryAgent(event.target.value)
+                  setHistoryCursor(null)
+                }}
+                value={historyAgent}
+              >
+                <option value="">All configurations</option>
+                {agentsQuery.data?.map((agent) => (
+                  <option key={agent.name} value={agent.name}>
+                    {agent.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {historyQuery.isPending && (
+              <p className="py-8 text-center text-sm text-slate-500">Loading run history…</p>
+            )}
+            {historyQuery.isError && <ApiErrorNotice error={historyQuery.error} />}
+            {historyQuery.data?.items.length === 0 && (
+              <p className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
+                No runs match these filters.
+              </p>
+            )}
+            {historyQuery.data && historyQuery.data.items.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[620px] border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs text-slate-500">
+                      <th className="px-3 py-2 font-medium">Run</th>
+                      <th className="px-3 py-2 font-medium">Configuration</th>
+                      <th className="px-3 py-2 font-medium">Status</th>
+                      <th className="px-3 py-2 font-medium">Created</th>
+                      <th className="px-3 py-2 text-right font-medium">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {historyQuery.data.items.map((run) => (
+                      <tr className="border-b border-slate-100 last:border-0" key={run.run_id}>
+                        <td className="px-3 py-3">
+                          <span className="block max-w-48 truncate font-mono text-xs text-slate-700">
+                            {run.run_id}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-xs text-slate-600">
+                          {run.agent ? `${run.agent} · v${run.agent_version}` : 'Ad hoc'}
+                        </td>
+                        <td className="px-3 py-3">
+                          <span className="inline-flex items-center gap-1.5 text-xs capitalize text-slate-700">
+                            <StatusIcon status={run.status} />
+                            {run.status}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-xs text-slate-500">
+                          {new Date(run.created_at).toLocaleString()}
+                        </td>
+                        <td className="px-3 py-3 text-right">
+                          <Button
+                            onClick={() => {
+                              setActiveRunId(run.run_id)
+                              setActiveRunConnectionId(connectionId)
+                            }}
+                            size="sm"
+                            variant="outline"
+                          >
+                            Inspect
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div className="mt-4 flex items-center justify-between gap-3">
+              <p className="text-xs text-slate-500">
+                Showing up to 20 runs. New runs may appear between pages.
+              </p>
+              <Button
+                disabled={!historyQuery.data?.next_cursor || historyQuery.isFetching}
+                onClick={() => setHistoryCursor(historyQuery.data?.next_cursor ?? null)}
+                size="sm"
+                variant="outline"
+              >
+                {historyQuery.isFetching ? (
+                  <LoaderCircle aria-hidden="true" className="animate-spin" />
+                ) : null}
+                Next page
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       )}
     </section>
   )
