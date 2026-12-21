@@ -37,6 +37,8 @@ token. Do not use that default outside the local demo.
 - Browse/filter run history, inspect ordered step status, and request cancellation.
 - Review credit balance, monthly budget, confirmed spend, unresolved estimated
   exposure, and configured model prices on the Usage page.
+- Store, inspect metadata for, and revoke tenant-owned provider keys from
+  Tenant access. Full provider secrets are not shown after saving.
 - See API liveness and dependency readiness independently.
 
 The Fake provider does not invoke tools by itself. API keys and tool bearer
@@ -46,6 +48,8 @@ boundary and does not stop an external call already in progress.
 Usage is reported in integer micro-dollars by the API and displayed as dollars
 with six decimal places. Pricing and credit top-ups are administrator-managed
 through the API; tenant users can view, but not change, them in the console.
+Provider keys are tenant-managed in the console; model routing and deployment
+provider configuration remain administrator-managed.
 
 ## Checks
 
