@@ -50,6 +50,9 @@ class Tenant(Base):
         server_default="10",
     )
     monthly_budget_micros: Mapped[int | None] = mapped_column(BigInteger)
+    webhook_secret_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
+    webhook_secret_last4: Mapped[str | None] = mapped_column(String(4))
+    webhook_secret_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Agent(Base):
@@ -131,8 +134,10 @@ class Run(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    input: Mapped[object] = mapped_column(JSONB, nullable=False)
+    input: Mapped[object | None] = mapped_column(JSONB)
     result: Mapped[object | None] = mapped_column(JSONB)
+    traceparent: Mapped[str | None] = mapped_column(String(128))
+    payload_purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[dict[str, object] | None] = mapped_column(JSONB)
     step_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
     locked_by: Mapped[str | None] = mapped_column(String(128))
@@ -320,6 +325,35 @@ class ProviderCredential(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WebhookDelivery(Base):
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        UniqueConstraint("run_id", "generation", name="uq_webhook_deliveries_run_generation"),
+        UniqueConstraint("event_id", name="uq_webhook_deliveries_event_id"),
+        Index("ix_webhook_deliveries_due", "status", "next_attempt_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    event_id: Mapped[UUID] = mapped_column(nullable=False, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    generation: Mapped[int] = mapped_column(nullable=False)
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    body: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    encrypted_secret: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Tool(Base):

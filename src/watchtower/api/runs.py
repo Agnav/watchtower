@@ -18,6 +18,10 @@ from watchtower.core.admission import consume_submission_token
 from watchtower.core.idempotency import canonical_request_hash
 from watchtower.db.models import Agent, AgentVersion, Outbox, Run, Step, Tenant, Tool
 from watchtower.db.session import get_session
+from watchtower.observability.metrics import increment
+from watchtower.observability.tracing import create_run_traceparent
+from watchtower.tools.security import ToolDestinationError, validate_tool_url
+from watchtower.webhooks import record_terminal_delivery
 
 router = APIRouter(prefix="/v1/runs", tags=["runs"])
 
@@ -31,6 +35,7 @@ class RunSubmission(BaseModel):
     model_policy: dict[str, JsonValue] = Field(default_factory=dict)
     limits: dict[str, int] = Field(default_factory=dict)
     key_source: Literal["platform", "tenant"] = "platform"
+    webhook_url: str | None = Field(default=None, max_length=2048)
     agent: str | None = Field(default=None, min_length=1, max_length=128)
     agent_version: int | None = Field(default=None, gt=0)
 
@@ -169,9 +174,7 @@ async def list_runs(
     has_more = len(rows) > limit
     page = rows[:limit]
     next_cursor = (
-        _encode_cursor(page[-1][0].created_at, page[-1][0].id)
-        if has_more and page
-        else None
+        _encode_cursor(page[-1][0].created_at, page[-1][0].id) if has_more and page else None
     )
     return RunListResponse(
         items=[
@@ -194,15 +197,11 @@ async def list_run_steps(
     tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[StepInspection]:
-    run = await session.scalar(
-        select(Run.id).where(Run.id == run_id, Run.tenant_id == tenant.id)
-    )
+    run = await session.scalar(select(Run.id).where(Run.id == run_id, Run.tenant_id == tenant.id))
     if run is None:
         raise ApiError(404, "not_found", "Run not found")
     steps = (
-        await session.scalars(
-            select(Step).where(Step.run_id == run_id).order_by(Step.step_index)
-        )
+        await session.scalars(select(Step).where(Step.run_id == run_id).order_by(Step.step_index))
     ).all()
     return [
         StepInspection(
@@ -217,11 +216,7 @@ async def list_run_steps(
                 if step.error and step.error.get("class", step.error.get("code")) is not None
                 else None
             ),
-            error_message=(
-                "Step failed"
-                if step.error is not None
-                else None
-            ),
+            error_message=("Step failed" if step.error is not None else None),
         )
         for step in steps
     ]
@@ -230,14 +225,13 @@ async def list_run_steps(
 @router.post("/{run_id}/cancel", response_model=RunCancellation)
 async def cancel_run(
     run_id: UUID,
+    request: Request,
     tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> RunCancellation:
     now = datetime.now(UTC)
     run = await session.scalar(
-        select(Run)
-        .where(Run.id == run_id, Run.tenant_id == tenant.id)
-        .with_for_update()
+        select(Run).where(Run.id == run_id, Run.tenant_id == tenant.id).with_for_update()
     )
     if run is None:
         raise ApiError(404, "not_found", "Run not found")
@@ -252,6 +246,12 @@ async def cancel_run(
         run.cancel_requested = True
         run.locked_by = None
         run.locked_until = None
+        await record_terminal_delivery(
+            session,
+            run,
+            now=now,
+            redis_url=request.app.state.settings.redis_url,
+        )
     else:
         run.cancel_requested = True
     await session.commit()
@@ -300,7 +300,35 @@ async def submit_run(
             headers={"Location": f"/v1/runs/{existing_run.id}"},
         )
 
+    app_settings = request.app.state.settings
+    if body.webhook_url is not None:
+        try:
+            validate_tool_url(body.webhook_url, local_demo=app_settings.local_demo)
+        except ToolDestinationError as error:
+            raise ApiError(422, "invalid_webhook_url", str(error)) from error
+        secret_exists = await session.scalar(
+            select(Tenant.id).where(
+                Tenant.id == tenant.id,
+                Tenant.webhook_secret_encrypted.is_not(None),
+            )
+        )
+        if secret_exists is None:
+            raise ApiError(
+                409,
+                "webhook_secret_missing",
+                "Create a webhook signing secret before submitting a callback URL",
+            )
+
     run_id = uuid4()
+    traceparent = create_run_traceparent(
+        str(run_id),
+        str(tenant.id),
+        {
+            key: request.headers[key]
+            for key in ("traceparent", "tracestate")
+            if key in request.headers
+        },
+    )
     agent_version: AgentVersion | None = None
     if body.agent is not None:
         agent_version, _ = await resolve_agent_version(
@@ -321,10 +349,14 @@ async def submit_run(
     else:
         input_value = body.input if body.input is not None else body.messages
         tool_rows = (
-            await session.scalars(
-                select(Tool).where(Tool.tenant_id == tenant.id, Tool.name.in_(body.tools))
-            )
-        ).all() if body.tools else []
+            (
+                await session.scalars(
+                    select(Tool).where(Tool.tenant_id == tenant.id, Tool.name.in_(body.tools))
+                )
+            ).all()
+            if body.tools
+            else []
+        )
         definitions = [
             {
                 "id": str(tool.id),
@@ -346,6 +378,8 @@ async def submit_run(
             "limits": body.limits,
             "key_source": body.key_source,
         }
+    if body.webhook_url is not None:
+        config_snapshot["webhook_url"] = body.webhook_url
     limits = config_snapshot.get("limits", {})
     max_duration_s = limits.get("max_duration_s", 120) if isinstance(limits, dict) else 120
     if not isinstance(max_duration_s, int) or max_duration_s <= 0:
@@ -389,7 +423,6 @@ async def submit_run(
             headers={"Retry-After": "1"},
         )
 
-    app_settings = request.app.state.settings
     try:
         retry_after = await consume_submission_token(
             redis,
@@ -423,6 +456,7 @@ async def submit_run(
             idempotency_key=key,
             request_hash=request_hash,
             input=input_value,
+            traceparent=traceparent,
             deadline_at=datetime.now(UTC) + timedelta(seconds=max_duration_s),
         )
         .on_conflict_do_nothing(
@@ -440,6 +474,11 @@ async def submit_run(
             )
         )
         await session.commit()
+        await increment(
+            app_settings.redis_url,
+            "watchtower_runs_total",
+            {"status": "queued"},
+        )
         return Response(
             content=RunAccepted(run_id=inserted_run_id, status="queued").model_dump_json(),
             status_code=status.HTTP_202_ACCEPTED,
@@ -475,9 +514,7 @@ async def get_run(
     tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> RunStatus:
-    run = await session.scalar(
-        select(Run).where(Run.id == run_id, Run.tenant_id == tenant.id)
-    )
+    run = await session.scalar(select(Run).where(Run.id == run_id, Run.tenant_id == tenant.id))
     if run is None:
         raise ApiError(404, "not_found", "Run not found")
     return RunStatus(

@@ -12,6 +12,8 @@ services:
       WATCHTOWER_OPENAI_API_KEY: ${WATCHTOWER_OPENAI_API_KEY:-}
       WATCHTOWER_OPENAI_BASE_URL: ${WATCHTOWER_OPENAI_BASE_URL:-}
       WATCHTOWER_GEMINI_API_KEY: ${WATCHTOWER_GEMINI_API_KEY:-}
+      WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT: ${WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+      WATCHTOWER_PAYLOAD_RETENTION_DAYS: ${WATCHTOWER_PAYLOAD_RETENTION_DAYS:-30}
     ports:
       - "8000:8000"
     depends_on:
@@ -63,6 +65,8 @@ services:
       WATCHTOWER_OPENAI_API_KEY: ${WATCHTOWER_OPENAI_API_KEY:-}
       WATCHTOWER_OPENAI_BASE_URL: ${WATCHTOWER_OPENAI_BASE_URL:-}
       WATCHTOWER_GEMINI_API_KEY: ${WATCHTOWER_GEMINI_API_KEY:-}
+      WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT: ${WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+      WATCHTOWER_PAYLOAD_RETENTION_DAYS: ${WATCHTOWER_PAYLOAD_RETENTION_DAYS:-30}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -105,6 +109,54 @@ services:
       interval: 5s
       timeout: 2s
       retries: 10
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    expose:
+      - "4317"
+      - "4318"
+    ports:
+      - "16686:16686"
+
+  metrics-exporter:
+    build: .
+    command: ["uv", "run", "--no-sync", "uvicorn", "watchtower.metrics_server:app", "--host", "0.0.0.0", "--port", "9100"]
+    environment:
+      WATCHTOWER_REDIS_URL: redis://redis:6379/0
+    expose:
+      - "9100"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    expose:
+      - "9090"
+    depends_on:
+      - metrics-exporter
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${WATCHTOWER_GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${WATCHTOWER_GRAFANA_PASSWORD:-local-grafana-password}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    restart: unless-stopped
 
   postgres:
     image: postgres:16

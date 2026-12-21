@@ -66,5 +66,20 @@ class ProviderCircuitBreakers:
             if state is not None and state.opened_at is not None:
                 state.probe_claimed = False
 
+    def snapshot(self) -> dict[tuple[str, str], float]:
+        now = self.clock()
+        result: dict[tuple[str, str], float] = {}
+        with self._lock:
+            for (scope, provider, _tenant_id), state in self._states.items():
+                if state.opened_at is None:
+                    value = 0.0
+                elif now - state.opened_at < self.open_s:
+                    value = 1.0
+                else:
+                    value = 2.0
+                key = (scope, provider)
+                result[key] = max(result.get(key, 0.0), value)
+        return result
+
 
 provider_circuit_breakers = ProviderCircuitBreakers()
