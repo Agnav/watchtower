@@ -39,6 +39,11 @@ token. Do not use that default outside the local demo.
   exposure, and configured model prices on the Usage page.
 - Store, inspect metadata for, and revoke tenant-owned provider keys from
   Tenant access. Full provider secrets are not shown after saving.
+- Create or rotate a webhook signing secret from Tenant access. Save the
+  one-time value before dismissing it; only its last four characters remain
+  visible afterward.
+- Add an optional callback URL when submitting a run. Terminal callbacks are
+  signed and retried; polling remains available if delivery is exhausted.
 - See API liveness and dependency readiness independently.
 
 The Fake provider does not invoke tools by itself. API keys and tool bearer
@@ -50,6 +55,8 @@ with six decimal places. Pricing and credit top-ups are administrator-managed
 through the API; tenant users can view, but not change, them in the console.
 Provider keys are tenant-managed in the console; model routing and deployment
 provider configuration remain administrator-managed.
+Webhook signing secrets are tenant-managed and held only in page memory when
+first revealed. A callback URL requires an active webhook secret.
 
 ## Checks
 
