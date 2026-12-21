@@ -7,15 +7,16 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from watchtower.api.agents import resolve_agent_version
 from watchtower.api.auth import AuthenticatedTenant, require_tenant
 from watchtower.api.errors import ApiError
+from watchtower.core.admission import consume_submission_token
 from watchtower.core.idempotency import canonical_request_hash
-from watchtower.db.models import Agent, AgentVersion, Outbox, Run, Step, Tool
+from watchtower.db.models import Agent, AgentVersion, Outbox, Run, Step, Tenant, Tool
 from watchtower.db.session import get_session
 
 router = APIRouter(prefix="/v1/runs", tags=["runs"])
@@ -270,6 +271,7 @@ async def submit_run(
     key = idempotency_key or str(uuid4())
     request_data = body.model_dump(mode="json", exclude_none=True)
     request_hash = canonical_request_hash(request_data)
+    redis = request.app.state.redis
     existing_run = await session.scalar(
         select(Run).where(
             Run.tenant_id == tenant.id,
@@ -343,6 +345,67 @@ async def submit_run(
     max_duration_s = limits.get("max_duration_s", 120) if isinstance(limits, dict) else 120
     if not isinstance(max_duration_s, int) or max_duration_s <= 0:
         raise ApiError(422, "invalid_run_limit", "max_duration_s must be a positive integer")
+
+    tenant_row = await session.scalar(
+        select(Tenant).where(Tenant.id == tenant.id).with_for_update()
+    )
+    if tenant_row is None:
+        raise ApiError(401, "unauthorized", "Tenant is no longer available")
+    existing_run = await session.scalar(
+        select(Run).where(Run.tenant_id == tenant.id, Run.idempotency_key == key)
+    )
+    if existing_run is not None:
+        if existing_run.request_hash != request_hash:
+            raise ApiError(
+                409,
+                "idempotency_key_reuse",
+                "Idempotency key was used with a different request",
+            )
+        return Response(
+            content=RunAccepted(
+                run_id=existing_run.id,
+                status=existing_run.status,
+            ).model_dump_json(),
+            status_code=status.HTTP_202_ACCEPTED,
+            media_type="application/json",
+            headers={"Location": f"/v1/runs/{existing_run.id}"},
+        )
+    active_count = await session.scalar(
+        select(func.count(Run.id)).where(
+            Run.tenant_id == tenant.id,
+            Run.status.in_(("queued", "running")),
+        )
+    )
+    if active_count is not None and active_count >= tenant_row.max_concurrent_runs:
+        raise ApiError(
+            429,
+            "active_run_limit",
+            "Tenant has reached its active run limit",
+            headers={"Retry-After": "1"},
+        )
+
+    app_settings = request.app.state.settings
+    try:
+        retry_after = await consume_submission_token(
+            redis,
+            tenant.id,
+            capacity=app_settings.submission_rate_limit,
+            window_s=app_settings.submission_rate_window_s,
+        )
+    except Exception as error:
+        await session.rollback()
+        raise ApiError(
+            503,
+            "admission_unavailable",
+            "Submission admission control is unavailable",
+        ) from error
+    if retry_after is not None:
+        raise ApiError(
+            429,
+            "submission_rate_limited",
+            "Tenant submission rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
 
     insert_run = (
         postgres_insert(Run)

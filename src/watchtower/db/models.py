@@ -24,6 +24,10 @@ class Tenant(Base):
     __tablename__ = "tenants"
     __table_args__ = (
         CheckConstraint("balance_micros >= 0", name="ck_tenants_balance_nonnegative"),
+        CheckConstraint(
+            "max_concurrent_runs > 0",
+            name="ck_tenants_max_concurrent_runs_positive",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -38,6 +42,11 @@ class Tenant(Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
+    )
+    max_concurrent_runs: Mapped[int] = mapped_column(
+        nullable=False,
+        default=10,
+        server_default="10",
     )
 
 

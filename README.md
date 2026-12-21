@@ -47,6 +47,33 @@ curl http://localhost:8000/v1/runs/<RUN_ID> \
   -H 'Authorization: Bearer <TENANT_API_KEY>'
 ```
 
+Saved agents are published as immutable versions. A run without an explicit
+version resolves to the latest version when first accepted:
+
+```sh
+curl -X POST http://localhost:8000/v1/agents/support/versions \
+  -H 'Authorization: Bearer <TENANT_API_KEY>' \
+  -H 'Content-Type: application/json' \
+  -d '{"system_prompt":"Answer support questions","tools":["create_ticket"],"limits":{"max_steps":8}}'
+
+curl -X POST http://localhost:8000/v1/runs \
+  -H 'Authorization: Bearer <TENANT_API_KEY>' \
+  -H 'Content-Type: application/json' \
+  -d '{"agent":"support","input":"Help me with my order"}'
+```
+
+Inspect tenant runs with `GET /v1/runs?status=queued&agent=support` and
+`GET /v1/runs/{id}/steps`. Cancel with `POST /v1/runs/{id}/cancel`; an active
+provider or tool call is allowed to finish, and cancellation is applied before
+the next step.
+
+New run submissions are capped at 1 MiB by default and limited to 60 requests
+per tenant per 60-second token-bucket window. Tenants have a default maximum of
+10 queued or running runs. Override the request and rate defaults with
+`WATCHTOWER_MAX_REQUEST_BYTES`, `WATCHTOWER_SUBMISSION_RATE_LIMIT`, and
+`WATCHTOWER_SUBMISSION_RATE_WINDOW_S`. Compose runs one worker process by
+default; `WATCHTOWER_WORKER_CONCURRENCY` sets the Taskiq worker process count.
+
 The local Fake provider returns a deterministic plain-text answer. Tool-loop
 and crash-recovery tests script the Fake provider and exercise an idempotent
 mock ticket endpoint; a Compose smoke check also exercises the live mock-tools

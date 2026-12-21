@@ -42,7 +42,7 @@ services:
         "worker",
         "watchtower.worker:broker",
         "--workers",
-        "1",
+        "${WATCHTOWER_WORKER_CONCURRENCY:-1}",
         "--shutdown-timeout",
         "60",
         "--wait-tasks-timeout",
