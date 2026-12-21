@@ -1,10 +1,13 @@
+import base64
+import binascii
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,7 +15,7 @@ from watchtower.api.agents import resolve_agent_version
 from watchtower.api.auth import AuthenticatedTenant, require_tenant
 from watchtower.api.errors import ApiError
 from watchtower.core.idempotency import canonical_request_hash
-from watchtower.db.models import AgentVersion, Outbox, Run, Tool
+from watchtower.db.models import Agent, AgentVersion, Outbox, Run, Step, Tool
 from watchtower.db.session import get_session
 
 router = APIRouter(prefix="/v1/runs", tags=["runs"])
@@ -62,6 +65,154 @@ class RunStatus(BaseModel):
     status: str
     result: JsonValue | None
     error: dict[str, JsonValue] | None
+
+
+class RunListItem(BaseModel):
+    run_id: UUID
+    status: str
+    agent: str | None
+    agent_version: int | None
+    created_at: datetime
+
+
+class RunListResponse(BaseModel):
+    items: list[RunListItem]
+    next_cursor: str | None
+
+
+class StepInspection(BaseModel):
+    step_index: int
+    type: str
+    status: str
+    attempt: int
+    started_at: datetime | None
+    finished_at: datetime | None
+    error_code: str | None
+    error_message: str | None
+
+
+def _encode_cursor(created_at: datetime, run_id: UUID) -> str:
+    value = json.dumps([created_at.isoformat(), str(run_id)], separators=(",", ":"))
+    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        value = json.loads(raw)
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError
+        created_at = datetime.fromisoformat(value[0])
+        if created_at.tzinfo is None:
+            raise ValueError
+        return created_at, UUID(value[1])
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError, binascii.Error) as error:
+        raise ApiError(422, "invalid_cursor", "Run cursor is invalid") from error
+
+
+@router.get("", response_model=RunListResponse)
+async def list_runs(
+    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    agent: str | None = None,
+    cursor: str | None = None,
+    limit: int = 50,
+) -> RunListResponse:
+    if not 1 <= limit <= 100:
+        raise ApiError(422, "invalid_limit", "limit must be between 1 and 100")
+    filter_status = status_filter
+    if filter_status is not None and filter_status not in {
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+    }:
+        raise ApiError(422, "invalid_status", "status filter is not supported")
+
+    statement = (
+        select(Run, Agent.name, AgentVersion.version)
+        .outerjoin(AgentVersion, Run.agent_version_id == AgentVersion.id)
+        .outerjoin(Agent, AgentVersion.agent_id == Agent.id)
+        .where(Run.tenant_id == tenant.id)
+    )
+    if filter_status is not None:
+        statement = statement.where(Run.status == filter_status)
+    if agent is not None:
+        statement = statement.where(Agent.name == agent)
+    if cursor is not None:
+        created_at, run_id = _decode_cursor(cursor)
+        statement = statement.where(
+            or_(
+                Run.created_at < created_at,
+                and_(Run.created_at == created_at, Run.id < run_id),
+            )
+        )
+    rows = (
+        await session.execute(
+            statement.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit + 1)
+        )
+    ).all()
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = (
+        _encode_cursor(page[-1][0].created_at, page[-1][0].id)
+        if has_more and page
+        else None
+    )
+    return RunListResponse(
+        items=[
+            RunListItem(
+                run_id=run.id,
+                status=run.status,
+                agent=agent_name,
+                agent_version=version,
+                created_at=run.created_at,
+            )
+            for run, agent_name, version in page
+        ],
+        next_cursor=next_cursor,
+    )
+
+
+@router.get("/{run_id}/steps", response_model=list[StepInspection])
+async def list_run_steps(
+    run_id: UUID,
+    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[StepInspection]:
+    run = await session.scalar(
+        select(Run.id).where(Run.id == run_id, Run.tenant_id == tenant.id)
+    )
+    if run is None:
+        raise ApiError(404, "not_found", "Run not found")
+    steps = (
+        await session.scalars(
+            select(Step).where(Step.run_id == run_id).order_by(Step.step_index)
+        )
+    ).all()
+    return [
+        StepInspection(
+            step_index=step.step_index,
+            type=step.type,
+            status=step.status,
+            attempt=step.attempt,
+            started_at=step.started_at,
+            finished_at=step.finished_at,
+            error_code=(
+                str(step.error.get("class", step.error.get("code")))
+                if step.error and step.error.get("class", step.error.get("code")) is not None
+                else None
+            ),
+            error_message=(
+                "Step failed"
+                if step.error is not None
+                else None
+            ),
+        )
+        for step in steps
+    ]
 
 
 @router.post("", response_model=RunAccepted, status_code=status.HTTP_202_ACCEPTED)
