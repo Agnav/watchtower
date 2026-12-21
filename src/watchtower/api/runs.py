@@ -42,6 +42,11 @@ class RunSubmission(BaseModel):
             raise ValueError("messages must contain at least one message")
         if any(limit <= 0 for limit in self.limits.values()):
             raise ValueError("run limits must be positive")
+        max_output_tokens = self.model_policy.get("max_output_tokens")
+        if max_output_tokens is not None and (
+            type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 32_768
+        ):
+            raise ValueError("max_output_tokens must be a whole number from 1 to 32768")
         if self.agent is not None and (
             self.messages is not None
             or bool(self.tools)

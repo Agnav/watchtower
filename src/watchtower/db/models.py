@@ -11,6 +11,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -48,6 +49,7 @@ class Tenant(Base):
         default=10,
         server_default="10",
     )
+    monthly_budget_micros: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class Agent(Base):
@@ -202,6 +204,95 @@ class Step(Base):
     error: Mapped[dict[str, object] | None] = mapped_column(JSONB)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ModelPrice(Base):
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        UniqueConstraint("provider", "model", name="uq_model_prices_provider_model"),
+        CheckConstraint("input_micros_per_1k >= 0", name="ck_model_price_input_nonnegative"),
+        CheckConstraint("output_micros_per_1k >= 0", name="ck_model_price_output_nonnegative"),
+        Index("ix_model_prices_tier_order", "tier", "priority"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    tier: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    priority: Mapped[int] = mapped_column(nullable=False, default=0)
+    input_micros_per_1k: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    output_micros_per_1k: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    enabled: Mapped[bool] = mapped_column(nullable=False, default=True, server_default="true")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ModelAttempt(Base):
+    __tablename__ = "model_attempts"
+    __table_args__ = (
+        UniqueConstraint("step_id", "attempt", name="uq_model_attempts_step_attempt"),
+        Index("ix_model_attempts_tenant_started", "tenant_id", "started_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    step_id: Mapped[UUID] = mapped_column(
+        ForeignKey("steps.id", ondelete="CASCADE"), nullable=False
+    )
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), nullable=False)
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    )
+    attempt: Mapped[int] = mapped_column(nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    key_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    input_micros_per_1k: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    output_micros_per_1k: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    markup_bps: Mapped[int] = mapped_column(nullable=False)
+    platform_fee_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reserved_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    budget_exposure_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    provider_cost_micros: Mapped[int | None] = mapped_column(BigInteger)
+    markup_micros: Mapped[int | None] = mapped_column(BigInteger)
+    fee_micros: Mapped[int | None] = mapped_column(BigInteger)
+    billed_micros: Mapped[int | None] = mapped_column(BigInteger)
+    usage_known: Mapped[bool] = mapped_column(nullable=False, default=False)
+    bound_exceeded: Mapped[bool] = mapped_column(nullable=False, default=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LedgerEntry(Base):
+    __tablename__ = "ledger_entries"
+    __table_args__ = (
+        UniqueConstraint("attempt_id", "kind", name="uq_ledger_attempt_kind"),
+        Index("ix_ledger_tenant_created", "tenant_id", "created_at"),
+        Index(
+            "uq_ledger_settle_step",
+            "step_id",
+            unique=True,
+            postgresql_where=text("kind = 'settle'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    )
+    run_id: Mapped[UUID | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
+    step_id: Mapped[UUID | None] = mapped_column(ForeignKey("steps.id", ondelete="SET NULL"))
+    attempt_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("model_attempts.id", ondelete="SET NULL")
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    balance_before: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    balance_after: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    details: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class Tool(Base):

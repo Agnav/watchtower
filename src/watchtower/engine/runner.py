@@ -8,7 +8,8 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from watchtower.config import Settings
-from watchtower.db.models import Outbox, Run, Step, Tool
+from watchtower.db.models import ModelAttempt, Outbox, Run, Step, Tool
+from watchtower.engine.billing import reserve_attempt, settle_attempt
 from watchtower.providers.base import CompletionRequest, Provider, ProviderError
 from watchtower.tools.executor import ToolExecutionConfig, ToolExecutionResult, execute_tool
 
@@ -48,9 +49,7 @@ async def _release_claim(
 ) -> None:
     async with session_factory() as session:
         run = await session.scalar(
-            select(Run)
-            .where(Run.id == run_id, Run.locked_by == claim_token)
-            .with_for_update()
+            select(Run).where(Run.id == run_id, Run.locked_by == claim_token).with_for_update()
         )
         if run is not None:
             run.status = "cancelled" if run.cancel_requested else "queued"
@@ -100,6 +99,7 @@ async def _persist_step(
     step_id: UUID,
     claim_token: str,
     response: dict[str, Any],
+    attempt_id: UUID | None,
     *,
     final: bool,
     session_factory: async_sessionmaker[AsyncSession],
@@ -125,6 +125,33 @@ async def _persist_step(
         step.status = "completed"
         step.response = response
         step.finished_at = now
+        if attempt_id is not None:
+            attempt = await session.scalar(
+                select(ModelAttempt).where(ModelAttempt.id == attempt_id).with_for_update()
+            )
+            if attempt is not None:
+                await settle_attempt(
+                    session,
+                    attempt=attempt,
+                    input_tokens=int(response.get("input_tokens", 0)),
+                    output_tokens=int(response.get("output_tokens", 0)),
+                    usage_known=True,
+                    successful=True,
+                    finished_at=now,
+                )
+                if attempt.bound_exceeded:
+                    run.status = "failed"
+                    run.error = {
+                        "code": "usage_exceeded_budget_bound",
+                        "message": "Provider-reported usage exceeded the reserved model cost bound",
+                    }
+                    step.status = "failed"
+                    step.error = dict(run.error)
+                    step.finished_at = now
+                    run.locked_by = None
+                    run.locked_until = None
+                    await session.commit()
+                    return False
         run.step_count += 1
         run.locked_by = None
         run.locked_until = None
@@ -151,6 +178,7 @@ async def _persist_provider_failure(
     step_id: UUID,
     claim_token: str,
     error: ProviderError,
+    attempt_id: UUID | None,
     session_factory: async_sessionmaker[AsyncSession],
     *,
     clock: Clock,
@@ -179,6 +207,20 @@ async def _persist_provider_failure(
             run.error = {"code": error.kind, "message": str(error)}
         run.locked_by = None
         run.locked_until = None
+        if attempt_id is not None:
+            attempt = await session.scalar(
+                select(ModelAttempt).where(ModelAttempt.id == attempt_id).with_for_update()
+            )
+            if attempt is not None:
+                await settle_attempt(
+                    session,
+                    attempt=attempt,
+                    input_tokens=0,
+                    output_tokens=0,
+                    usage_known=False,
+                    successful=False,
+                    finished_at=now,
+                )
         await session.commit()
 
 
@@ -283,6 +325,17 @@ async def advance_one_step(
             clock=clock,
         ):
             return False
+        run = await session.scalar(
+            select(Run)
+            .where(
+                Run.id == run_id,
+                Run.locked_by == claim_token,
+                Run.locked_until > clock(),
+            )
+            .with_for_update()
+        )
+        if run is None:
+            return False
 
         completed_steps = list(
             (
@@ -325,13 +378,17 @@ async def advance_one_step(
                 if isinstance(definition.get("credential_ref"), str)
             ]
             credential_rows = (
-                await session.scalars(
-                    select(Tool).where(
-                        Tool.tenant_id == tenant_id,
-                        Tool.id.in_(credential_ids),
+                (
+                    await session.scalars(
+                        select(Tool).where(
+                            Tool.tenant_id == tenant_id,
+                            Tool.id.in_(credential_ids),
+                        )
                     )
-                )
-            ).all() if credential_ids else []
+                ).all()
+                if credential_ids
+                else []
+            )
             credentials_by_id = {
                 str(tool.id): tool.auth_secret_encrypted for tool in credential_rows
             }
@@ -343,7 +400,9 @@ async def advance_one_step(
                     url=str(definition.get("url", "")),
                     input_schema=definition.get("input_schema", {}),
                     auth_type=str(definition.get("auth_type", "none")),
-                    auth_secret_encrypted=credentials_by_id.get(str(definition.get("credential_ref"))),
+                    auth_secret_encrypted=credentials_by_id.get(
+                        str(definition.get("credential_ref"))
+                    ),
                     timeout_ms=int(definition.get("timeout_ms", 5000)),
                 )
                 for name, definition in definitions_by_name.items()
@@ -428,6 +487,52 @@ async def advance_one_step(
         step.model = model_name
         step.request = request_body
         step_id = step.id
+        attempt_record: ModelAttempt | None = None
+        if action == "model":
+            policy = snapshot.get("model_policy", {})
+            max_output_tokens = (
+                int(policy.get("max_output_tokens", 1024)) if isinstance(policy, dict) else 1024
+            )
+            key_source = str(snapshot.get("key_source", "platform"))
+            attempt_record, reserve_error = await reserve_attempt(
+                session,
+                run=run,
+                step=step,
+                provider=provider_name or "fake",
+                model=model_name or "fake",
+                key_source=key_source,
+                messages=messages,
+                max_output_tokens=max_output_tokens,
+                markup_bps=active_settings.markup_bps,
+                platform_fee_micros=active_settings.platform_fee_per_step_micros,
+                started_at=now,
+            )
+            if attempt_record is None:
+                error_code = reserve_error or "budget_exceeded"
+                error_message = {
+                    "pricing_unavailable": (
+                        "No enabled price is configured for this provider and model"
+                    ),
+                    "input_cost_unbounded": "Input exceeds the supported billing bound",
+                    "insufficient_balance": (
+                        "Tenant balance does not cover the estimated model charge"
+                    ),
+                    "budget_exceeded": (
+                        "Run or monthly budget does not cover the estimated model cost"
+                    ),
+                }.get(error_code, "The model attempt could not be reserved")
+                run.status = "failed"
+                run.error = {
+                    "code": error_code,
+                    "message": error_message,
+                }
+                step.status = "failed"
+                step.error = {"class": error_code, "message": error_message}
+                step.finished_at = now
+                run.locked_by = None
+                run.locked_until = None
+                await session.commit()
+                return False
         await session.commit()
 
     heartbeat = asyncio.create_task(
@@ -444,9 +549,7 @@ async def advance_one_step(
             provider = providers[provider_name or "fake"]
             policy = snapshot.get("model_policy", {})
             max_output_tokens = (
-                int(policy.get("max_output_tokens", 1024))
-                if isinstance(policy, dict)
-                else 1024
+                int(policy.get("max_output_tokens", 1024)) if isinstance(policy, dict) else 1024
             )
             completion = await provider.complete(
                 CompletionRequest(
@@ -471,6 +574,7 @@ async def advance_one_step(
                 step_id,
                 claim_token,
                 response_data,
+                attempt_record.id if attempt_record else None,
                 final=not completion.tool_calls,
                 session_factory=session_factory,
                 clock=clock,
@@ -510,6 +614,7 @@ async def advance_one_step(
                 step_id,
                 claim_token,
                 response_data,
+                None,
                 final=False,
                 session_factory=session_factory,
                 clock=clock,
@@ -520,6 +625,7 @@ async def advance_one_step(
             step_id,
             claim_token,
             error,
+            attempt_record.id if attempt_record else None,
             session_factory,
             clock=clock,
         )

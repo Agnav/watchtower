@@ -36,6 +36,11 @@ async def create_tenant(client: AsyncClient, name: str) -> dict[str, str]:
         headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
         json={"name": name},
     )
+    await client.post(
+        f"/v1/admin/tenants/{response.json()['tenant_id']}/top-ups",
+        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+        json={"amount_micros": 1_000_000, "reason": "test run credits"},
+    )
     return {"Authorization": f"Bearer {response.json()['api_key']}"}
 
 

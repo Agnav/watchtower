@@ -7,8 +7,9 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from watchtower.config import Settings
-from watchtower.db.models import Outbox, Run, Step
+from watchtower.db.models import LedgerEntry, ModelAttempt, Outbox, Run, Step, Tenant
 from watchtower.engine.advance import advance
+from watchtower.engine.billing import settle_attempt
 from watchtower.engine.outbox import publish_pending
 from watchtower.engine.sweeper import sweep_once
 from watchtower.main import create_app
@@ -23,6 +24,11 @@ async def create_run(client: AsyncClient) -> tuple[UUID, dict[str, str]]:
         "/v1/admin/tenants",
         headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
         json={"name": "engine-tenant"},
+    )
+    await client.post(
+        f"/v1/admin/tenants/{tenant_response.json()['tenant_id']}/top-ups",
+        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+        json={"amount_micros": 1_000_000, "reason": "test run credits"},
     )
     api_key = tenant_response.json()["api_key"]
     auth = {"Authorization": f"Bearer {api_key}"}
@@ -58,18 +64,58 @@ async def test_advance_persists_a_fake_model_step_and_ignores_duplicate_job(
                 {"fake": provider},
                 worker_id="duplicate-worker",
             )
+            await client.put(
+                "/v1/admin/model-prices",
+                headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+                json={
+                    "provider": "fake",
+                    "model": "fake",
+                    "input_micros_per_1k": 999,
+                    "output_micros_per_1k": 999,
+                },
+            )
             response = await client.get(f"/v1/runs/{run_id}", headers=auth)
+            usage = await client.get("/v1/usage?group_by=model", headers=auth)
 
         assert completed is True
         assert duplicate is False
         assert provider.calls == 1
         assert response.json()["status"] == "succeeded"
         assert response.json()["result"] == "A durable answer"
+        assert usage.json()["items"][0]["period"] == "fake"
+        assert usage.json()["items"][0]["provider_cost_micros"] == 3
         async with app.state.session_factory() as session:
             steps = (
                 await session.scalars(select(Step).where(Step.run_id == run_id))
             ).all()
             run = await session.get(Run, run_id)
+            attempt = await session.scalar(
+                select(ModelAttempt).where(ModelAttempt.run_id == run_id)
+            )
+            entries = (
+                await session.scalars(
+                    select(LedgerEntry).where(LedgerEntry.run_id == run_id)
+                )
+            ).all()
+            tenant = await session.get(Tenant, run.tenant_id if run else None)
+            if attempt is not None:
+                await settle_attempt(
+                    session,
+                    attempt=attempt,
+                    input_tokens=12,
+                    output_tokens=4,
+                    usage_known=True,
+                    successful=True,
+                    finished_at=datetime.now(UTC),
+                )
+                await session.commit()
+                replayed_entries = (
+                    await session.scalars(
+                        select(LedgerEntry).where(LedgerEntry.run_id == run_id)
+                    )
+                ).all()
+            else:
+                replayed_entries = []
         assert len(steps) == 1
         assert steps[0].status == "completed"
         assert steps[0].step_index == 0
@@ -77,6 +123,129 @@ async def test_advance_persists_a_fake_model_step_and_ignores_duplicate_job(
         assert steps[0].response["input_tokens"] == 12
         assert run is not None
         assert run.step_count == 1
+        assert attempt is not None
+        assert attempt.usage_known is True
+        assert attempt.provider_cost_micros is not None
+        assert attempt.input_micros_per_1k == 100
+        assert attempt.output_micros_per_1k == 200
+        assert {entry.kind for entry in entries} == {"reserve", "release", "settle"}
+        assert len(replayed_entries) == len(entries)
+        assert sum(entry.amount_micros for entry in entries) == -attempt.billed_micros
+        assert tenant is not None
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_run_budget_blocks_dispatch_and_records_no_credit_debit(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    provider = FakeProvider()
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            tenant_response = await client.post(
+                "/v1/admin/tenants",
+                headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+                json={"name": "budget-limited"},
+            )
+            tenant_id = tenant_response.json()["tenant_id"]
+            auth = {"Authorization": f"Bearer {tenant_response.json()['api_key']}"}
+            await client.post(
+                f"/v1/admin/tenants/{tenant_id}/top-ups",
+                headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+                json={"amount_micros": 100_000, "reason": "budget test"},
+            )
+            submitted = await client.post(
+                "/v1/runs",
+                headers=auth,
+                json={"input": "hello", "limits": {"max_cost_micros": 1}},
+            )
+            run_id = UUID(submitted.json()["run_id"])
+            finished = await advance(
+                run_id,
+                app.state.session_factory,
+                {"fake": provider},
+                worker_id="budget-worker",
+            )
+            state = await client.get(f"/v1/runs/{run_id}", headers=auth)
+        assert finished is False
+        assert provider.calls == 0
+        assert state.json()["error"]["code"] == "budget_exceeded"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_concurrent_model_reservations_atomically_enforce_monthly_budget(
+    service_urls,
+    migrate_database,
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    provider = FakeProvider(latency_s=0.01)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            tenant_response = await client.post(
+                "/v1/admin/tenants",
+                headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+                json={"name": "concurrent-budget"},
+            )
+            tenant_id = tenant_response.json()["tenant_id"]
+            auth = {"Authorization": f"Bearer {tenant_response.json()['api_key']}"}
+            admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+            await client.put(
+                "/v1/admin/model-prices",
+                headers=admin,
+                json={
+                    "provider": "fake",
+                    "model": "fake",
+                    "input_micros_per_1k": 100,
+                    "output_micros_per_1k": 200,
+                },
+            )
+            await client.post(
+                f"/v1/admin/tenants/{tenant_id}/top-ups",
+                headers=admin,
+                json={"amount_micros": 100_000, "reason": "concurrency test"},
+            )
+            await client.put(
+                f"/v1/admin/tenants/{tenant_id}/budget",
+                headers=admin,
+                json={"monthly_budget_micros": 2_000},
+            )
+            run_ids = []
+            for _ in range(2):
+                submission = await client.post(
+                    "/v1/runs",
+                    headers=auth,
+                    json={"input": "hello"},
+                )
+                run_ids.append(UUID(submission.json()["run_id"]))
+
+            outcomes = await asyncio.gather(
+                *(
+                    advance(
+                        run_id,
+                        app.state.session_factory,
+                        {"fake": provider},
+                        worker_id=f"budget-worker-{index}",
+                    )
+                    for index, run_id in enumerate(run_ids)
+                )
+            )
+            states = [
+                await client.get(f"/v1/runs/{run_id}", headers=auth) for run_id in run_ids
+            ]
+
+        assert provider.calls == 1, (
+            outcomes,
+            [response.json() for response in states],
+        )
+        assert sum(outcomes) == 1
+        assert {response.json()["status"] for response in states} == {"succeeded", "failed"}
+        failed = next(
+            response.json() for response in states if response.json()["status"] == "failed"
+        )
+        assert failed["error"]["code"] == "budget_exceeded"
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -135,9 +304,20 @@ async def test_expired_in_flight_step_is_retried_without_duplicate_step(
             steps = (
                 await session.scalars(select(Step).where(Step.run_id == run_id))
             ).all()
+            attempts = (
+                await session.scalars(
+                    select(ModelAttempt)
+                    .where(ModelAttempt.run_id == run_id)
+                    .order_by(ModelAttempt.attempt)
+                )
+            ).all()
         assert len(steps) == 1
         assert steps[0].status == "completed"
         assert steps[0].attempt == 2
+        assert len(attempts) == 2
+        assert attempts[0].usage_known is False
+        assert attempts[0].budget_exposure_micros > 0
+        assert attempts[1].usage_known is True
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -201,6 +381,15 @@ async def test_fake_provider_error_is_persisted_as_a_failed_step(service_urls, m
         async with app.state.session_factory() as session:
             run = await session.get(Run, run_id)
             step = await session.scalar(select(Step).where(Step.run_id == run_id))
+            attempt = await session.scalar(
+                select(ModelAttempt).where(ModelAttempt.run_id == run_id)
+            )
+            entries = (
+                await session.scalars(
+                    select(LedgerEntry).where(LedgerEntry.run_id == run_id)
+                )
+            ).all()
+            tenant = await session.get(Tenant, run.tenant_id if run else None)
 
         assert completed is False
         assert run is not None
@@ -211,6 +400,13 @@ async def test_fake_provider_error_is_persisted_as_a_failed_step(service_urls, m
             "class": "transient",
             "message": "Injected Fake provider failure: transient",
         }
+        assert attempt is not None
+        assert attempt.usage_known is False
+        assert attempt.budget_exposure_micros > 0
+        assert {entry.kind for entry in entries} == {"reserve", "release"}
+        assert sum(entry.amount_micros for entry in entries) == 0
+        assert tenant is not None
+        assert tenant.balance_micros == 1_000_000
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             result = await client.get(f"/v1/runs/{run_id}", headers=auth)
         assert result.json()["status"] == "failed"
