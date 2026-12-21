@@ -6,6 +6,7 @@ services:
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
       WATCHTOWER_ADMIN_TOKEN: ${WATCHTOWER_ADMIN_TOKEN:-local-admin-token}
       WATCHTOWER_LOCAL_DEMO: "true"
+      WATCHTOWER_MASTER_KEY: ${WATCHTOWER_MASTER_KEY:-}
     ports:
       - "8000:8000"
     depends_on:
@@ -51,6 +52,7 @@ services:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
       WATCHTOWER_LOCAL_DEMO: "true"
+      WATCHTOWER_MASTER_KEY: ${WATCHTOWER_MASTER_KEY:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
