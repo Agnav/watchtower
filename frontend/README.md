@@ -26,7 +26,7 @@ changes.
 The local API Compose configuration uses `local-admin-token` as its demo admin
 token. Do not use that default outside the local demo.
 
-## Workflows and M1 limits
+## Workflows and current limits
 
 - Provision a tenant, connect with a tenant API key, and issue/list/revoke keys.
 - Register, list, and delete tenant tools. The local mock-ticket example uses
@@ -35,12 +35,17 @@ token. Do not use that default outside the local demo.
   fails. Tool permission is opt-in per run.
 - Publish immutable saved-agent versions and submit runs with the latest version.
 - Browse/filter run history, inspect ordered step status, and request cancellation.
+- Review credit balance, monthly budget, confirmed spend, unresolved estimated
+  exposure, and configured model prices on the Usage page.
 - See API liveness and dependency readiness independently.
 
 The Fake provider does not invoke tools by itself. API keys and tool bearer
 secrets are kept in memory and are cleared on disconnect or page reload; tenant
 keys must be entered again after a reload. Cancellation is observed at a step
 boundary and does not stop an external call already in progress.
+Usage is reported in integer micro-dollars by the API and displayed as dollars
+with six decimal places. Pricing and credit top-ups are administrator-managed
+through the API; tenant users can view, but not change, them in the console.
 
 ## Checks
 

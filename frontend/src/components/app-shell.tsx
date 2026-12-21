@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Bot,
   Boxes,
+  ChartNoAxesCombined,
   KeyRound,
   Orbit,
   Play,
@@ -13,11 +14,12 @@ import {
 import { StatusIndicator } from '@/features/status/status-indicator'
 import { useConnectionStore } from '@/stores/connection-store'
 
-export type ConsolePage = 'runs' | 'agents' | 'tools' | 'access'
+export type ConsolePage = 'runs' | 'agents' | 'usage' | 'tools' | 'access'
 
 const navigation: Array<{ id: ConsolePage; label: string; icon: typeof Play }> = [
   { id: 'runs', label: 'Runs', icon: Play },
   { id: 'agents', label: 'Agents', icon: Bot },
+  { id: 'usage', label: 'Usage', icon: ChartNoAxesCombined },
   { id: 'tools', label: 'Tools', icon: Boxes },
   { id: 'access', label: 'Access', icon: KeyRound },
 ]
