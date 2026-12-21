@@ -1,6 +1,4 @@
-import asyncio
 import hashlib
-import os
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -13,28 +11,8 @@ from watchtower.main import create_app
 ADMIN_TOKEN = "test-admin-token"
 
 
-async def migrate_database(service_urls: dict[str, str]) -> None:
-    environment = os.environ | {
-        "WATCHTOWER_DATABASE_URL": service_urls["database_url"],
-        "WATCHTOWER_REDIS_URL": service_urls["redis_url"],
-    }
-    process = await asyncio.create_subprocess_exec(
-        "uv",
-        "run",
-        "--no-sync",
-        "alembic",
-        "upgrade",
-        "head",
-        env=environment,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await process.communicate()
-    assert process.returncode == 0, (stdout + stderr).decode()
-
-
 @pytest.mark.usefixtures("configured_env")
-async def test_tenant_api_keys_are_hashed_revocable_and_isolated(service_urls):
+async def test_tenant_api_keys_are_hashed_revocable_and_isolated(service_urls, migrate_database):
     await migrate_database(service_urls)
     app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
 

@@ -56,6 +56,19 @@ async def test_alembic_migrates_an_empty_database(service_urls):
     stdout, stderr = await process.communicate()
 
     assert process.returncode == 0, (stdout + stderr).decode()
+    check_process = await asyncio.create_subprocess_exec(
+        "uv",
+        "run",
+        "--no-sync",
+        "alembic",
+        "check",
+        env=environment,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    check_stdout, check_stderr = await check_process.communicate()
+    assert check_process.returncode == 0, (check_stdout + check_stderr).decode()
+
     engine = create_async_engine(service_urls["database_url"])
     async with engine.connect() as connection:
         table_names = await connection.run_sync(
