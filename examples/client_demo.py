@@ -30,7 +30,11 @@ def main() -> None:
 
     api_key = os.getenv("WATCHTOWER_API_KEY")
     if not api_key:
-        parser.error("set WATCHTOWER_API_KEY to an existing tenant API key")
+        parser.error("set WATCHTOWER_API_KEY to an existing project API key")
+    project_id = os.getenv("WATCHTOWER_PROJECT_ID")
+    if not project_id:
+        parser.error("set WATCHTOWER_PROJECT_ID to the project ID for that API key")
+    project_path = f"/v1/projects/{project_id}"
     base_url = os.getenv("WATCHTOWER_BASE_URL", "http://127.0.0.1:8000")
     auth = {"Authorization": f"Bearer {api_key}"}
     agent_name = args.agent or "data-extraction"
@@ -38,13 +42,13 @@ def main() -> None:
 
     with httpx.Client(base_url=base_url, timeout=30) as client:
         version_response = client.post(
-            f"/v1/agents/{agent_name}/versions",
+            f"{project_path}/agents/{agent_name}/versions",
             headers=auth,
             json=config,
         )
         version_response.raise_for_status()
         submitted = client.post(
-            "/v1/runs",
+            f"{project_path}/runs",
             headers=auth,
             json={"agent": agent_name, "input": args.input},
         )
@@ -52,12 +56,12 @@ def main() -> None:
         run_id = submitted.json()["run_id"]
         deadline = time.monotonic() + args.timeout_seconds
         while time.monotonic() < deadline:
-            status_response = client.get(f"/v1/runs/{run_id}", headers=auth)
+            status_response = client.get(f"{project_path}/runs/{run_id}", headers=auth)
             status_response.raise_for_status()
             run = status_response.json()
             if run["status"] in {"succeeded", "failed", "cancelled"}:
                 usage_response = client.get(
-                    "/v1/usage",
+                    f"{project_path}/usage",
                     headers=auth,
                     params={"group_by": "model"},
                 )

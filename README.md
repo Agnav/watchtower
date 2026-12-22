@@ -111,22 +111,23 @@ curl -X POST http://localhost:8000/v1/projects/<PROJECT_ID>/runs \
   -d '{"agent":"support","input":"Help me with my order"}'
 ```
 
-Inspect tenant runs with `GET /v1/runs?status=queued&agent=support` and
-`GET /v1/runs/{id}/steps`. Cancel with `POST /v1/runs/{id}/cancel`; an active
+Inspect project runs with `GET /v1/projects/{project_id}/runs?status=queued&agent=support` and
+`GET /v1/projects/{project_id}/runs/{id}/steps`. Cancel with
+`POST /v1/projects/{project_id}/runs/{id}/cancel`; an active
 provider or tool call is allowed to finish, and cancellation is applied before
 the next step.
 
 New run submissions are capped at 1 MiB by default and limited to 60 requests
-per tenant per 60-second token-bucket window. Tenants have a default maximum of
+per project per 60-second token-bucket window. Projects have a default maximum of
 10 queued or running runs. Override the request and rate defaults with
 `WATCHTOWER_MAX_REQUEST_BYTES`, `WATCHTOWER_SUBMISSION_RATE_LIMIT`, and
 `WATCHTOWER_SUBMISSION_RATE_WINDOW_S`. Compose runs one worker process by
 default; `WATCHTOWER_WORKER_CONCURRENCY` sets the Taskiq worker process count.
 
-Run inputs can set `limits.max_cost_micros` to cap a run. Budget and credit
+Run inputs can set `limits.max_cost_micros` to cap a run. Project budget
 reservations occur before each model dispatch; tool steps are not charged.
 Unknown provider outcomes keep estimated monthly exposure reserved, while
-failed calls release their credit hold. The local Fake provider returns a
+failed calls release their budget reservation. The local Fake provider returns a
 deterministic plain-text answer. Tool-loop
 and crash-recovery tests script the Fake provider and exercise an idempotent
 mock ticket endpoint; a Compose smoke check also exercises the live mock-tools
@@ -134,12 +135,12 @@ service.
 
 ## Register a tool
 
-Tools are tenant-scoped. For the local mock service, register its exact
+Tools are project-scoped. For the local mock service, register its exact
 internal Compose URL:
 
 ```sh
-curl -X POST http://localhost:8000/v1/tools \
-  -H 'Authorization: Bearer <TENANT_API_KEY>' \
+curl -X POST http://localhost:8000/v1/projects/<PROJECT_ID>/tools \
+  -H 'Authorization: Bearer <PROJECT_API_KEY>' \
   -H 'Content-Type: application/json' \
   -d '{
     "name":"create_ticket",
