@@ -12,18 +12,18 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from watchtower.api.agents import resolve_agent_version
-from watchtower.api.auth import AuthenticatedTenant, require_tenant
+from watchtower.api.auth import Principal, require_project, require_run_project
 from watchtower.api.errors import ApiError
 from watchtower.core.admission import consume_submission_token
 from watchtower.core.idempotency import canonical_request_hash
-from watchtower.db.models import Agent, AgentVersion, Outbox, Run, Step, Tenant, Tool
+from watchtower.db.models import Agent, AgentVersion, Outbox, Project, Run, Step, Tenant, Tool
 from watchtower.db.session import get_session
 from watchtower.observability.metrics import increment
 from watchtower.observability.tracing import create_run_traceparent
 from watchtower.tools.security import ToolDestinationError, validate_tool_url
 from watchtower.webhooks import record_terminal_delivery
 
-router = APIRouter(prefix="/v1/runs", tags=["runs"])
+router = APIRouter(tags=["runs"])
 
 
 class RunSubmission(BaseModel):
@@ -34,7 +34,7 @@ class RunSubmission(BaseModel):
     tools: list[str] = Field(default_factory=list)
     model_policy: dict[str, JsonValue] = Field(default_factory=dict)
     limits: dict[str, int] = Field(default_factory=dict)
-    key_source: Literal["platform", "tenant"] = "platform"
+    key_source: Literal["tenant"] = "tenant"
     webhook_url: str | None = Field(default=None, max_length=2048)
     agent: str | None = Field(default=None, min_length=1, max_length=128)
     agent_version: int | None = Field(default=None, gt=0)
@@ -127,9 +127,10 @@ def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
         raise ApiError(422, "invalid_cursor", "Run cursor is invalid") from error
 
 
-@router.get("", response_model=RunListResponse)
+@router.get("/v1/runs", response_model=RunListResponse)
+@router.get("/v1/projects/{project_id}/runs", response_model=RunListResponse)
 async def list_runs(
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    principal: Annotated[Principal, Depends(require_run_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
     status_filter: Annotated[str | None, Query(alias="status")] = None,
     agent: str | None = None,
@@ -152,7 +153,7 @@ async def list_runs(
         select(Run, Agent.name, AgentVersion.version)
         .outerjoin(AgentVersion, Run.agent_version_id == AgentVersion.id)
         .outerjoin(Agent, AgentVersion.agent_id == Agent.id)
-        .where(Run.tenant_id == tenant.id)
+        .where(Run.project_id == principal.project_id)
     )
     if filter_status is not None:
         statement = statement.where(Run.status == filter_status)
@@ -191,13 +192,14 @@ async def list_runs(
     )
 
 
-@router.get("/{run_id}/steps", response_model=list[StepInspection])
+@router.get("/v1/projects/{project_id}/runs/{run_id}/steps", response_model=list[StepInspection])
 async def list_run_steps(
+    project_id: UUID,
     run_id: UUID,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[StepInspection]:
-    run = await session.scalar(select(Run.id).where(Run.id == run_id, Run.tenant_id == tenant.id))
+    run = await session.scalar(select(Run.id).where(Run.id == run_id, Run.project_id == project_id))
     if run is None:
         raise ApiError(404, "not_found", "Run not found")
     steps = (
@@ -222,16 +224,17 @@ async def list_run_steps(
     ]
 
 
-@router.post("/{run_id}/cancel", response_model=RunCancellation)
+@router.post("/v1/projects/{project_id}/runs/{run_id}/cancel", response_model=RunCancellation)
 async def cancel_run(
+    project_id: UUID,
     run_id: UUID,
     request: Request,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> RunCancellation:
     now = datetime.now(UTC)
     run = await session.scalar(
-        select(Run).where(Run.id == run_id, Run.tenant_id == tenant.id).with_for_update()
+        select(Run).where(Run.id == run_id, Run.project_id == project_id).with_for_update()
     )
     if run is None:
         raise ApiError(404, "not_found", "Run not found")
@@ -262,24 +265,40 @@ async def cancel_run(
     )
 
 
-@router.post("", response_model=RunAccepted, status_code=status.HTTP_202_ACCEPTED)
+@router.post("/v1/runs", response_model=RunAccepted, status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/v1/projects/{project_id}/runs",
+    response_model=RunAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def submit_run(
     body: RunSubmission,
     request: Request,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_run_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
     idempotency_key: Annotated[
         str | None,
         Header(alias="Idempotency-Key", min_length=1, max_length=255),
     ] = None,
 ) -> Response:
+    if tenant.project_id is None:
+        raise ApiError(404, "not_found", "Project not found")
+    active_project = await session.scalar(
+        select(Project.id).where(
+            Project.id == tenant.project_id,
+            Project.tenant_id == tenant.tenant_id,
+            Project.deleted_at.is_(None),
+        )
+    )
+    if active_project is None:
+        raise ApiError(404, "not_found", "Project not found")
     key = idempotency_key or str(uuid4())
     request_data = body.model_dump(mode="json", exclude_none=True)
     request_hash = canonical_request_hash(request_data)
     redis = request.app.state.redis
     existing_run = await session.scalar(
         select(Run).where(
-            Run.tenant_id == tenant.id,
+            Run.project_id == tenant.project_id,
             Run.idempotency_key == key,
         )
     )
@@ -297,7 +316,7 @@ async def submit_run(
             ).model_dump_json(),
             status_code=status.HTTP_202_ACCEPTED,
             media_type="application/json",
-            headers={"Location": f"/v1/runs/{existing_run.id}"},
+            headers={"Location": f"/v1/projects/{tenant.project_id}/runs/{existing_run.id}"},
         )
 
     app_settings = request.app.state.settings
@@ -308,8 +327,8 @@ async def submit_run(
             raise ApiError(422, "invalid_webhook_url", str(error)) from error
         secret_exists = await session.scalar(
             select(Tenant.id).where(
-                Tenant.id == tenant.id,
-                Tenant.webhook_secret_encrypted.is_not(None),
+                Project.id == tenant.project_id,
+                Project.webhook_secret_encrypted.is_not(None),
             )
         )
         if secret_exists is None:
@@ -322,7 +341,7 @@ async def submit_run(
     run_id = uuid4()
     traceparent = create_run_traceparent(
         str(run_id),
-        str(tenant.id),
+        str(tenant.tenant_id),
         {
             key: request.headers[key]
             for key in ("traceparent", "tracestate")
@@ -333,7 +352,8 @@ async def submit_run(
     if body.agent is not None:
         agent_version, _ = await resolve_agent_version(
             session,
-            tenant.id,
+            tenant.tenant_id,
+            tenant.project_id,
             body.agent,
             body.agent_version,
         )
@@ -351,7 +371,9 @@ async def submit_run(
         tool_rows = (
             (
                 await session.scalars(
-                    select(Tool).where(Tool.tenant_id == tenant.id, Tool.name.in_(body.tools))
+                    select(Tool).where(
+                        Tool.project_id == tenant.project_id, Tool.name.in_(body.tools)
+                    )
                 )
             ).all()
             if body.tools
@@ -386,12 +408,12 @@ async def submit_run(
         raise ApiError(422, "invalid_run_limit", "max_duration_s must be a positive integer")
 
     tenant_row = await session.scalar(
-        select(Tenant).where(Tenant.id == tenant.id).with_for_update()
+        select(Tenant).where(Tenant.id == tenant.tenant_id).with_for_update()
     )
     if tenant_row is None:
         raise ApiError(401, "unauthorized", "Tenant is no longer available")
     existing_run = await session.scalar(
-        select(Run).where(Run.tenant_id == tenant.id, Run.idempotency_key == key)
+        select(Run).where(Run.project_id == tenant.project_id, Run.idempotency_key == key)
     )
     if existing_run is not None:
         if existing_run.request_hash != request_hash:
@@ -407,15 +429,20 @@ async def submit_run(
             ).model_dump_json(),
             status_code=status.HTTP_202_ACCEPTED,
             media_type="application/json",
-            headers={"Location": f"/v1/runs/{existing_run.id}"},
+            headers={"Location": f"/v1/projects/{tenant.project_id}/runs/{existing_run.id}"},
         )
     active_count = await session.scalar(
         select(func.count(Run.id)).where(
-            Run.tenant_id == tenant.id,
+            Run.project_id == tenant.project_id,
             Run.status.in_(("queued", "running")),
         )
     )
-    if active_count is not None and active_count >= tenant_row.max_concurrent_runs:
+    project_row = await session.scalar(
+        select(Project).where(Project.id == tenant.project_id).with_for_update()
+    )
+    if project_row is None:
+        raise ApiError(404, "not_found", "Project not found")
+    if active_count is not None and active_count >= project_row.max_concurrent_runs:
         raise ApiError(
             429,
             "active_run_limit",
@@ -426,9 +453,9 @@ async def submit_run(
     try:
         retry_after = await consume_submission_token(
             redis,
-            tenant.id,
-            capacity=app_settings.submission_rate_limit,
-            window_s=app_settings.submission_rate_window_s,
+            tenant.project_id,
+            capacity=project_row.submission_rate_limit,
+            window_s=project_row.submission_rate_window_s,
         )
     except Exception as error:
         await session.rollback()
@@ -449,7 +476,8 @@ async def submit_run(
         postgres_insert(Run)
         .values(
             id=run_id,
-            tenant_id=tenant.id,
+            tenant_id=tenant.tenant_id,
+            project_id=tenant.project_id,
             agent_version_id=agent_version.id if agent_version is not None else None,
             config_snapshot=config_snapshot,
             status="queued",
@@ -460,7 +488,7 @@ async def submit_run(
             deadline_at=datetime.now(UTC) + timedelta(seconds=max_duration_s),
         )
         .on_conflict_do_nothing(
-            index_elements=[Run.tenant_id, Run.idempotency_key],
+            index_elements=[Run.project_id, Run.idempotency_key],
         )
         .returning(Run.id)
     )
@@ -483,11 +511,11 @@ async def submit_run(
             content=RunAccepted(run_id=inserted_run_id, status="queued").model_dump_json(),
             status_code=status.HTTP_202_ACCEPTED,
             media_type="application/json",
-            headers={"Location": f"/v1/runs/{inserted_run_id}"},
+            headers={"Location": f"/v1/projects/{tenant.project_id}/runs/{inserted_run_id}"},
         )
 
     existing_run = await session.scalar(
-        select(Run).where(Run.tenant_id == tenant.id, Run.idempotency_key == key)
+        select(Run).where(Run.project_id == tenant.project_id, Run.idempotency_key == key)
     )
     if existing_run is None:
         raise ApiError(409, "idempotency_conflict", "Could not resolve the idempotency key")
@@ -504,17 +532,22 @@ async def submit_run(
         ).model_dump_json(),
         status_code=status.HTTP_202_ACCEPTED,
         media_type="application/json",
-        headers={"Location": f"/v1/runs/{existing_run.id}"},
+        headers={"Location": f"/v1/projects/{tenant.project_id}/runs/{existing_run.id}"},
     )
 
 
-@router.get("/{run_id}", response_model=RunStatus)
+@router.get("/v1/runs/{run_id}", response_model=RunStatus)
+@router.get("/v1/projects/{project_id}/runs/{run_id}", response_model=RunStatus)
 async def get_run(
     run_id: UUID,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    principal: Annotated[Principal, Depends(require_run_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> RunStatus:
-    run = await session.scalar(select(Run).where(Run.id == run_id, Run.tenant_id == tenant.id))
+    if principal.project_id is None:
+        raise ApiError(404, "not_found", "Project not found")
+    run = await session.scalar(
+        select(Run).where(Run.id == run_id, Run.project_id == principal.project_id)
+    )
     if run is None:
         raise ApiError(404, "not_found", "Run not found")
     return RunStatus(

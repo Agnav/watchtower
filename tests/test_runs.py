@@ -1,13 +1,13 @@
 import asyncio
 
 import pytest
+from conftest import create_test_workspace, project_path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from watchtower.config import Settings
 from watchtower.db.models import Outbox, Run
 from watchtower.main import create_app
-from conftest import create_test_workspace, project_path
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -53,6 +53,9 @@ async def test_submit_poll_and_idempotency_are_tenant_scoped(service_urls, migra
             assert first.status_code == 202
             assert repeat.status_code == 202
             assert first.json()["run_id"] == repeat.json()["run_id"]
+            assert repeat.headers["location"] == project_path(
+                auth, f"/runs/{first.json()['run_id']}"
+            )
             assert conflict.status_code == 409
             assert conflict.json()["error"]["code"] == "idempotency_key_reuse"
             assert polling.status_code == 200
