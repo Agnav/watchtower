@@ -177,20 +177,21 @@ async def callback(
 @router.post("/auth/logout", include_in_schema=False)
 async def logout(request: Request) -> RedirectResponse:
     token = request.cookies.get("wos_session")
+    provider = request.app.state.identity_provider
     response = RedirectResponse(request.app.state.settings.workos_frontend_url, status_code=303)
     response.delete_cookie("wos_session", path="/")
-    if token:
+    if token and provider is not None:
         try:
             claims = jwt.decode(token, options={"verify_signature": False})
             session_id = claims.get("sid")
             if isinstance(session_id, str):
                 url = await run_in_threadpool(
-                    request.app.state.identity_provider.logout_url,
+                    provider.logout_url,
                     session_id=session_id,
                     return_to=request.app.state.settings.workos_frontend_url,
                 )
                 return RedirectResponse(url, status_code=303)
-        except jwt.PyJWTError:
+        except Exception:
             pass
     return response
 

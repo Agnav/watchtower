@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import jwt
 import pytest
 from conftest import create_test_workspace
 from httpx import ASGITransport, AsyncClient
@@ -332,6 +333,29 @@ async def test_callback_rejects_mismatched_oauth_state(service_urls, migrate_dat
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_oauth_state"
     assert identity.authenticated_codes == []
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_logout_clears_cookie_even_without_workos_configuration(
+    service_urls, migrate_database
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls, workos_frontend_url="http://console.test/"))
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            client.cookies.set(
+                "wos_session",
+                jwt.encode({"sid": "session-id"}, key="", algorithm="none"),
+            )
+            response = await client.post("/auth/logout", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "http://console.test/"
+    assert "wos_session=" in response.headers["set-cookie"]
+    assert "Max-Age=0" in response.headers["set-cookie"]
 
 
 @pytest.mark.usefixtures("configured_env")
