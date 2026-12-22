@@ -26,12 +26,14 @@ class FakeWorkOS:
         organization_id: str | None = None,
         membership_rows: list[object] | None = None,
         invitation_id: str = "inv-test",
+        session_authenticated: bool = True,
     ):
         self.user_id = user_id
         self.email = email
         self.organization_id = organization_id
         self.membership_rows = membership_rows or []
         self.invitation_id = invitation_id
+        self.session_authenticated = session_authenticated
         self.created_organizations: list[tuple[str, str]] = []
         self.added_memberships: list[tuple[str, str, str]] = []
         self.authenticated_codes: list[tuple[str, str | None]] = []
@@ -43,8 +45,18 @@ class FakeWorkOS:
     def load_sealed_session(self, *, sealed_session: str, cookie_password: str | None) -> object:
         assert sealed_session == "sealed-test-session"
         return SimpleNamespace(
-            authenticate=lambda: SimpleNamespace(authenticated=True),
-            unseal_data=lambda _sealed, _password: {"access_token": "workos-access-token"},
+            authenticate=lambda: SimpleNamespace(authenticated=self.session_authenticated),
+            refresh=lambda: SimpleNamespace(
+                authenticated=True,
+                sealed_session="sealed-refreshed-session",
+            ),
+            unseal_data=lambda sealed, _password: {
+                "access_token": (
+                    "refreshed-access-token"
+                    if sealed == "sealed-refreshed-session"
+                    else "workos-access-token"
+                )
+            },
         )
 
     def login_url(self, *, state: str) -> str:
@@ -233,6 +245,49 @@ async def test_sealed_workos_session_authenticates_the_me_endpoint(
     assert response.json()["projects"] == [
         {"id": workspace["X-Test-Project-ID"], "name": "Default"}
     ]
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_expired_sealed_session_refreshes_and_rotates_the_cookie(
+    service_urls, migrate_database, monkeypatch
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    identity = FakeWorkOS(session_authenticated=False)
+    app.state.identity_provider = identity
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            workspace = await create_test_workspace(client, "refreshed-session")
+            async with app.state.session_factory() as session:
+                tenant = await session.get(Tenant, UUID(workspace["X-Tenant-ID"]))
+                assert tenant is not None
+                organization_id = tenant.workos_org_id
+            identity.membership_rows.append(
+                SimpleNamespace(
+                    user_id="test-user",
+                    organization_id=organization_id,
+                    status="active",
+                    role=SimpleNamespace(slug="admin"),
+                )
+            )
+
+            async def fake_verify(_request, token: str) -> dict[str, object]:
+                assert token == "refreshed-access-token"
+                return {
+                    "sub": "test-user",
+                    "org_id": organization_id,
+                    "role": "admin",
+                }
+
+            monkeypatch.setattr("watchtower.api.auth._verify_human_token", fake_verify)
+            client.cookies.set("wos_session", "sealed-test-session")
+            response = await client.get("/v1/me")
+
+    assert response.status_code == 200
+    assert "wos_session=sealed-refreshed-session" in response.headers["set-cookie"]
 
 
 @pytest.mark.usefixtures("configured_env")
