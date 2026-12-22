@@ -72,63 +72,41 @@ Check readiness:
 curl http://localhost:8000/readyz
 ```
 
-Create a tenant and save the returned API key:
+Configure WorkOS AuthKit before signing in. See
+[`docs/workos-setup.md`](docs/workos-setup.md) for the required Dashboard setup
+and environment variables. Open the console at `http://localhost:5173`, sign in,
+and copy a project API key from **Access & settings**.
 
-```sh
-curl -X POST http://localhost:8000/v1/admin/tenants \
-  -H 'Authorization: Bearer local-admin-token' \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"demo"}'
-```
-
-Tenants start with a zero credit balance. Configure the Fake model price and
-top up a tenant before its first model step:
-
-```sh
-curl -X PUT http://localhost:8000/v1/admin/model-prices \
-  -H 'Authorization: Bearer local-admin-token' \
-  -H 'Content-Type: application/json' \
-  -d '{"provider":"fake","model":"fake","input_micros_per_1k":100,"output_micros_per_1k":200}'
-
-curl -X POST http://localhost:8000/v1/admin/tenants/<TENANT_ID>/top-ups \
-  -H 'Authorization: Bearer local-admin-token' \
-  -H 'Content-Type: application/json' \
-  -d '{"amount_micros":1000000,"reason":"local demo credits"}'
-```
-
-Set an optional monthly budget through
-`PUT /v1/admin/tenants/{tenant_id}/budget` with
-`{"monthly_budget_micros":5000000}`. Usage is available from
-`GET /v1/usage?group_by=day` or `group_by=model`; amounts are integer
-micro-dollars. `WATCHTOWER_MARKUP_BPS` and
-`WATCHTOWER_PLATFORM_FEE_PER_STEP_MICROS` configure managed markup and the
-per-successful-model-step fee. Price rates are snapshotted per attempt, so
-editing a model price does not change historical accounting.
+New users get an organization and a `Default` project. Add a BYOK provider
+credential under organization settings before running a real model. BYOK works
+without Watchtower credits and has no Watchtower platform fee. Project budgets
+and limits are configured per project; usage is available at
+`GET /v1/projects/<PROJECT_ID>/usage?group_by=day` (or `group by=model`).
 
 Submit a plain run and poll it:
 
 ```sh
-curl -X POST http://localhost:8000/v1/runs \
-  -H 'Authorization: Bearer <TENANT_API_KEY>' \
+curl -X POST http://localhost:8000/v1/projects/<PROJECT_ID>/runs \
+  -H 'Authorization: Bearer <PROJECT_API_KEY>' \
   -H 'Idempotency-Key: demo-run-1' \
   -H 'Content-Type: application/json' \
   -d '{"input":"Say hello"}'
 
-curl http://localhost:8000/v1/runs/<RUN_ID> \
-  -H 'Authorization: Bearer <TENANT_API_KEY>'
+curl http://localhost:8000/v1/projects/<PROJECT_ID>/runs/<RUN_ID> \
+  -H 'Authorization: Bearer <PROJECT_API_KEY>'
 ```
 
 Saved agents are published as immutable versions. A run without an explicit
 version resolves to the latest version when first accepted:
 
 ```sh
-curl -X POST http://localhost:8000/v1/agents/support/versions \
-  -H 'Authorization: Bearer <TENANT_API_KEY>' \
+curl -X POST http://localhost:8000/v1/projects/<PROJECT_ID>/agents/support/versions \
+  -H 'Authorization: Bearer <PROJECT_API_KEY>' \
   -H 'Content-Type: application/json' \
   -d '{"system_prompt":"Answer support questions","tools":["create_ticket"],"limits":{"max_steps":8}}'
 
-curl -X POST http://localhost:8000/v1/runs \
-  -H 'Authorization: Bearer <TENANT_API_KEY>' \
+curl -X POST http://localhost:8000/v1/projects/<PROJECT_ID>/runs \
+  -H 'Authorization: Bearer <PROJECT_API_KEY>' \
   -H 'Content-Type: application/json' \
   -d '{"agent":"support","input":"Help me with my order"}'
 ```
