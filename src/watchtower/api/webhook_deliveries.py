@@ -1,26 +1,32 @@
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from watchtower.api.auth import require_admin
+from watchtower.api.auth import Principal, require_project
 from watchtower.db.models import Run, WebhookDelivery
 from watchtower.db.session import get_session
 
-router = APIRouter(prefix="/v1/admin/webhook-deliveries", tags=["admin"])
+router = APIRouter(
+    prefix="/v1/projects/{project_id}/webhook-deliveries",
+    tags=["webhook deliveries"],
+)
 
 
 @router.get("")
 async def list_webhook_deliveries(
+    project_id: UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _: Annotated[None, Depends(require_admin)],
+    principal: Annotated[Principal, Depends(require_project)],
     status: Annotated[Literal["pending", "delivered", "failed"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[dict[str, object]]:
     statement = (
         select(WebhookDelivery, Run.tenant_id)
         .join(Run, WebhookDelivery.run_id == Run.id)
+        .where(Run.project_id == project_id, Run.tenant_id == principal.tenant_id)
         .order_by(WebhookDelivery.created_at.desc())
         .limit(limit)
     )

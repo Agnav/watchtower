@@ -2,23 +2,13 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import create_test_workspace, project_path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
 
 from watchtower.config import Settings
 from watchtower.db.models import Run, Step
 from watchtower.main import create_app
-
-ADMIN_TOKEN = "test-admin-token"
-
-
-async def create_tenant(client: AsyncClient, name: str) -> dict[str, str]:
-    response = await client.post(
-        "/v1/admin/tenants",
-        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
-        json={"name": name},
-    )
-    return {"Authorization": f"Bearer {response.json()['api_key']}"}
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -27,15 +17,15 @@ async def test_run_listing_has_stable_cursor_and_tenant_scoped_filters(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            auth = await create_tenant(client, "run-list-owner")
-            other_auth = await create_tenant(client, "run-list-other")
+            auth = await create_test_workspace(client, "run-list-owner")
+            other_auth = await create_test_workspace(client, "run-list-other")
             run_ids = []
             for index in range(3):
                 response = await client.post(
-                    "/v1/runs",
+                    project_path(auth, "/runs"),
                     headers=auth | {"Idempotency-Key": f"list-run-{index}"},
                     json={"input": f"request-{index}"},
                 )
@@ -49,13 +39,15 @@ async def test_run_listing_has_stable_cursor_and_tenant_scoped_filters(
                 )
                 await session.commit()
 
-            page_one = await client.get("/v1/runs?limit=1&status=queued", headers=auth)
+            page_one = await client.get(
+                project_path(auth, "/runs?limit=1&status=queued"), headers=auth
+            )
             assert page_one.status_code == 200
             assert len(page_one.json()["items"]) == 1
             cursor = page_one.json()["next_cursor"]
             assert cursor
             page_two = await client.get(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 params={"limit": 1, "status": "queued", "cursor": cursor},
                 headers=auth,
             )
@@ -63,11 +55,15 @@ async def test_run_listing_has_stable_cursor_and_tenant_scoped_filters(
             assert page_one.json()["items"][0]["run_id"] != page_two.json()["items"][0]["run_id"]
             assert page_two.json()["next_cursor"]
 
-            other_page = await client.get("/v1/runs", headers=other_auth)
+            other_page = await client.get(project_path(other_auth, "/runs"), headers=other_auth)
             assert other_page.json()["items"] == []
-            invalid_cursor = await client.get("/v1/runs?cursor=bad", headers=auth)
+            invalid_cursor = await client.get(
+                project_path(auth, "/runs?cursor=bad"), headers=auth
+            )
             assert invalid_cursor.status_code == 422
-            invalid_status = await client.get("/v1/runs?status=unknown", headers=auth)
+            invalid_status = await client.get(
+                project_path(auth, "/runs?status=unknown"), headers=auth
+            )
             assert invalid_status.status_code == 422
 
 
@@ -77,13 +73,13 @@ async def test_step_inspection_is_ordered_and_does_not_return_payloads(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            auth = await create_tenant(client, "step-list-owner")
-            other_auth = await create_tenant(client, "step-list-other")
+            auth = await create_test_workspace(client, "step-list-owner")
+            other_auth = await create_test_workspace(client, "step-list-other")
             accepted = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth,
                 json={"input": "inspect me"},
             )
@@ -115,7 +111,9 @@ async def test_step_inspection_is_ordered_and_does_not_return_payloads(
                 )
                 await session.commit()
 
-            inspected = await client.get(f"/v1/runs/{run_id}/steps", headers=auth)
+            inspected = await client.get(
+                project_path(auth, f"/runs/{run_id}/steps"), headers=auth
+            )
             assert inspected.status_code == 200
             assert [step["step_index"] for step in inspected.json()] == [0, 1]
             assert inspected.json()[1]["attempt"] == 2
@@ -124,7 +122,11 @@ async def test_step_inspection_is_ordered_and_does_not_return_payloads(
             assert "do-not-return" not in inspected.text
             assert "sensitive detail" not in inspected.text
 
-            private = await client.get(f"/v1/runs/{run_id}/steps", headers=other_auth)
-            missing = await client.get(f"/v1/runs/{uuid4()}/steps", headers=auth)
+            private = await client.get(
+                project_path(other_auth, f"/runs/{run_id}/steps"), headers=other_auth
+            )
+            missing = await client.get(
+                project_path(auth, f"/runs/{uuid4()}/steps"), headers=auth
+            )
             assert private.status_code == 404
             assert missing.status_code == 404

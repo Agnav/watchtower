@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from typing import Any, cast
 
 import httpx
 
@@ -36,9 +37,9 @@ class GeminiProvider:
                 parts: list[dict[str, object]] = []
                 if message.get("content"):
                     parts.append({"text": str(message["content"])})
-                calls = message.get("tool_calls", [])
-                if isinstance(calls, list):
-                    for call in calls:
+                calls_value = message.get("tool_calls", [])
+                if isinstance(calls_value, list):
+                    for call in calls_value:
                         if isinstance(call, dict):
                             call_id = str(call.get("id", ""))
                             name = str(call.get("name", ""))
@@ -122,19 +123,25 @@ class GeminiProvider:
         if not response.is_success:
             raise ProviderError("permanent", f"Provider returned HTTP {response.status_code}")
         try:
-            data = response.json()
-            candidate = data["candidates"][0]
-            parts = candidate["content"]["parts"]
+            data = cast(dict[str, Any], response.json())
+            candidate = cast(dict[str, Any], data["candidates"][0])
+            parts = cast(list[dict[str, object]], candidate["content"]["parts"])
             text = "".join(str(part.get("text", "")) for part in parts if "text" in part) or None
-            calls = [
-                ToolCall(
-                    id=f"gemini-{index}",
-                    name=part["functionCall"]["name"],
-                    arguments=part["functionCall"].get("args", {}),
-                )
-                for index, part in enumerate(parts)
-                if "functionCall" in part
-            ]
+            calls: list[ToolCall] = []
+            for index, part in enumerate(parts):
+                function_call = part.get("functionCall")
+                if not isinstance(function_call, dict):
+                    continue
+                name = function_call.get("name")
+                arguments = function_call.get("args", {})
+                if isinstance(name, str) and isinstance(arguments, dict):
+                    calls.append(
+                        ToolCall(
+                            id=f"gemini-{index}",
+                            name=name,
+                            arguments=arguments,
+                        )
+                    )
             usage = data.get("usageMetadata", {})
             return CompletionResponse(
                 text=text,

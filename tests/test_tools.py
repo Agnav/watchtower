@@ -3,6 +3,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from conftest import create_test_workspace, install_test_human_auth, project_path
 from httpcore import AsyncNetworkStream, ConnectError
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -15,19 +16,7 @@ from watchtower.main import create_app
 from watchtower.tools.executor import _bounded_response_body, execute_tool
 from watchtower.tools.security import GuardedNetworkBackend, peer_is_allowed, validate_tool_url
 
-ADMIN_TOKEN = "test-admin-token"
 MASTER_KEY = base64.b64encode(b"m" * 32).decode()
-
-
-async def create_tenant(client: AsyncClient, name: str) -> tuple[UUID, dict[str, str]]:
-    response = await client.post(
-        "/v1/admin/tenants",
-        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
-        json={"name": name},
-    )
-    tenant_id = UUID(response.json()["tenant_id"])
-    api_key = response.json()["api_key"]
-    return tenant_id, {"Authorization": f"Bearer {api_key}"}
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -36,7 +25,8 @@ async def test_tool_registry_encrypts_bearer_token_and_is_tenant_scoped(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN, master_key=MASTER_KEY))
+    app = create_app(Settings(**service_urls, master_key=MASTER_KEY))
+    install_test_human_auth(app)
     body = {
         "name": "create_ticket",
         "description": "Create a ticket",
@@ -52,17 +42,18 @@ async def test_tool_registry_encrypts_bearer_token_and_is_tenant_scoped(
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            tenant_id, auth = await create_tenant(client, "tools-owner")
-            _, other_auth = await create_tenant(client, "tools-other")
+            auth = await create_test_workspace(client, "tools-owner")
+            other_auth = await create_test_workspace(client, "tools-other")
+            tenant_id = UUID(auth["X-Tenant-ID"])
 
-            created = await client.post("/v1/tools", headers=auth, json=body)
+            created = await client.post(project_path(auth, "/tools"), headers=auth, json=body)
             assert created.status_code == 201
             assert created.json()["auth_type"] == "bearer"
             assert "secret" not in created.text
             assert "private-tool-token" not in created.text
 
-            listed = await client.get("/v1/tools", headers=auth)
-            other_listed = await client.get("/v1/tools", headers=other_auth)
+            listed = await client.get(project_path(auth, "/tools"), headers=auth)
+            other_listed = await client.get(project_path(other_auth, "/tools"), headers=other_auth)
             assert [tool["name"] for tool in listed.json()] == ["create_ticket"]
             assert other_listed.json() == []
 
@@ -72,11 +63,13 @@ async def test_tool_registry_encrypts_bearer_token_and_is_tenant_scoped(
             assert stored.auth_secret_encrypted != b"private-tool-token"
             assert decrypt_secret(stored.auth_secret_encrypted, MASTER_KEY) == "private-tool-token"
 
-            hidden = await client.delete("/v1/tools/create_ticket", headers=other_auth)
+            hidden = await client.delete(
+                project_path(other_auth, "/tools/create_ticket"), headers=other_auth
+            )
             assert hidden.status_code == 404
-            deleted = await client.delete("/v1/tools/create_ticket", headers=auth)
+            deleted = await client.delete(project_path(auth, "/tools/create_ticket"), headers=auth)
             assert deleted.status_code == 204
-            assert (await client.get("/v1/tools", headers=auth)).json() == []
+            assert (await client.get(project_path(auth, "/tools"), headers=auth)).json() == []
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -85,7 +78,8 @@ async def test_tool_registry_rejects_duplicate_names_and_requires_key_for_bearer
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     body = {
         "name": "lookup_order",
         "description": "Lookup an order",
@@ -95,19 +89,21 @@ async def test_tool_registry_rejects_duplicate_names_and_requires_key_for_bearer
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            _, auth = await create_tenant(client, "duplicate-tools")
-            assert (await client.post("/v1/tools", headers=auth, json=body)).status_code == 201
-            duplicate = await client.post("/v1/tools", headers=auth, json=body)
+            auth = await create_test_workspace(client, "duplicate-tools")
+            path = project_path(auth, "/tools")
+            assert (await client.post(path, headers=auth, json=body)).status_code == 201
+            duplicate = await client.post(path, headers=auth, json=body)
             assert duplicate.status_code == 409
 
             bearer = body | {"name": "secure", "auth": {"type": "bearer", "secret": "token"}}
-            unavailable = await client.post("/v1/tools", headers=auth, json=bearer)
+            app.state.settings.master_key = None
+            unavailable = await client.post(path, headers=auth, json=bearer)
             assert unavailable.status_code == 503
             invalid_url = body | {"name": "unsafe", "url": "http://127.0.0.1:8081/private"}
-            rejected = await client.post("/v1/tools", headers=auth, json=invalid_url)
+            rejected = await client.post(path, headers=auth, json=invalid_url)
             assert rejected.status_code == 422
             invalid_schema = body | {"name": "bad-schema", "input_schema": {"type": "wrong"}}
-            schema_response = await client.post("/v1/tools", headers=auth, json=invalid_schema)
+            schema_response = await client.post(path, headers=auth, json=invalid_schema)
             assert schema_response.status_code == 422
 
 
@@ -236,7 +232,7 @@ async def test_executor_sends_encrypted_bearer_token_and_stable_headers(monkeypa
 
     monkeypatch.setattr(
         executor_module,
-        "_make_transport",
+        "make_guarded_transport",
         lambda settings: httpx.MockTransport(handler),
     )
     result = await execute_tool(

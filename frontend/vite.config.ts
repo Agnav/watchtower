@@ -13,6 +13,7 @@ export default defineConfig({
   server: {
     proxy: {
       '/v1': 'http://localhost:8000',
+      '/auth': 'http://localhost:8000',
       '/healthz': 'http://localhost:8000',
       '/readyz': 'http://localhost:8000',
     },

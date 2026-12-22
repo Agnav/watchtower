@@ -28,7 +28,8 @@ def test_cost_uses_ceiling_integer_micro_dollars_for_managed_and_byok():
     assert managed.billed_micros == 1_004
     assert byok.provider_cost_micros == 3
     assert byok.markup_micros == 0
-    assert byok.billed_micros == 1_000
+    assert byok.fee_micros == 0
+    assert byok.billed_micros == 0
 
 
 @pytest.mark.parametrize("numerator,denominator,result", [(0, 7, 0), (1, 7, 1), (14, 7, 2)])

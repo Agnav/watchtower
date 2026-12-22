@@ -1,3 +1,5 @@
+import { useConnectionStore } from '@/stores/connection-store'
+
 export type ApiErrorDetail = { field?: string; message?: string; code?: string }
 
 export type ApiErrorBody = {
@@ -33,16 +35,27 @@ export async function apiRequest<T>(
   apiKey?: string,
 ): Promise<T> {
   const headers = new Headers(options.headers)
+  const projectId = useConnectionStore.getState().selectedProjectId
+  let resolvedPath = path
+  if (projectId) {
+    const projectBase = `/v1/projects/${encodeURIComponent(projectId)}`
+    for (const route of ['/agents', '/tools', '/api-keys', '/webhook-secret', '/runs', '/usage']) {
+      if (path === `/v1${route}` || path.startsWith(`/v1${route}/`) || path.startsWith(`/v1${route}?`)) {
+        resolvedPath = `${projectBase}${path.slice(3)}`
+        break
+      }
+    }
+  }
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  if (apiKey) {
+  if (apiKey && apiKey !== 'session') {
     headers.set('Authorization', `Bearer ${apiKey}`)
   }
 
   let response: Response
   try {
-    response = await fetch(path, { ...options, headers })
+    response = await fetch(resolvedPath, { ...options, headers, credentials: 'same-origin' })
   } catch {
     throw new ApiError('Could not reach Watchtower. Check that the API is running.', 0)
   }

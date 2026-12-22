@@ -4,8 +4,41 @@ import httpx
 import pytest
 
 from watchtower.providers.base import CompletionRequest, ProviderError
+from watchtower.providers.fake import FakeProvider
 from watchtower.providers.gemini import GeminiProvider
 from watchtower.providers.openai_compat import OpenAICompatibleProvider
+
+
+@pytest.mark.asyncio
+async def test_fake_provider_local_chaos_controls_are_opt_in_and_deterministic():
+    provider = FakeProvider(
+        failure_probability=1,
+        seed=7,
+        tool_calls_enabled=True,
+    )
+    request = CompletionRequest(
+        "fake",
+        [{"role": "user", "content": "chaos-tool:run-1"}],
+        tools=[
+            {
+                "name": "create_ticket",
+                "parameters": {"type": "object"},
+            }
+        ],
+    )
+    with pytest.raises(ProviderError) as failed:
+        await provider.complete(request)
+    assert failed.value.kind == "transient"
+
+    no_failures = FakeProvider(tool_calls_enabled=True)
+    response = await no_failures.complete(request)
+    assert response.tool_calls[0].name == "create_ticket"
+    assert response.tool_calls[0].arguments["subject"] == "chaos-test ticket"
+
+    ordinary = FakeProvider()
+    plain_response = await ordinary.complete(request)
+    assert plain_response.tool_calls == []
+    assert plain_response.text == "Fake response"
 
 
 def client_factory(handler):

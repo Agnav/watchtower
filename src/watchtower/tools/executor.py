@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Any, cast
 from uuid import UUID
 
 import httpx
@@ -18,7 +19,7 @@ MAX_RESPONSE_BYTES = 256 * 1024
 TRUNCATION_MARKER = "\n[TRUNCATED: tool response exceeded 256 KB]"
 
 
-def _make_transport(settings: Settings) -> httpx.AsyncBaseTransport:
+def make_guarded_transport(settings: Settings) -> httpx.AsyncBaseTransport:
     transport = httpx.AsyncHTTPTransport(retries=0, trust_env=False, http2=False)
     transport._pool._network_backend = GuardedNetworkBackend(  # type: ignore[attr-defined]
         local_demo=settings.local_demo
@@ -73,7 +74,7 @@ async def execute_tool(
 ) -> ToolExecutionResult:
     validate_tool_url(tool.url, local_demo=settings.local_demo)
     validator = Draft202012Validator(tool.input_schema)
-    validation_error = next(iter(validator.iter_errors(arguments)), None)
+    validation_error = next(iter(validator.iter_errors(cast(Any, arguments))), None)
     if validation_error is not None:
         return ToolExecutionResult(
             content=f"Tool arguments are invalid: {validation_error.message}",
@@ -103,7 +104,7 @@ async def execute_tool(
 
     timeout = httpx.Timeout(tool.timeout_ms / 1000)
     async with httpx.AsyncClient(
-        transport=_make_transport(settings),
+        transport=make_guarded_transport(settings),
         timeout=timeout,
         follow_redirects=False,
         trust_env=False,

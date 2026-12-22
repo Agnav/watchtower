@@ -1,3 +1,4 @@
+from typing import Any, cast
 from uuid import UUID
 
 from redis.asyncio import Redis
@@ -37,7 +38,7 @@ async def consume_submission_token(
     window_s: int,
 ) -> int | None:
     """Return None when admitted, otherwise the required whole-second delay."""
-    result = await redis.eval(
+    result = await cast(Any, redis).eval(
         RATE_LIMIT_SCRIPT,
         1,
         f"watchtower:submission-rate:{tenant_id}",

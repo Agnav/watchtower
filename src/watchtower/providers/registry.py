@@ -6,7 +6,14 @@ from watchtower.providers.openai_compat import OpenAICompatibleProvider
 
 
 def build_provider_registry(settings: Settings) -> dict[str, Provider]:
-    registry: dict[str, Provider] = {"fake": FakeProvider()}
+    registry: dict[str, Provider] = {
+        "fake": FakeProvider(
+            latency_s=settings.fake_latency_s,
+            failure_probability=settings.fake_failure_probability,
+            seed=settings.fake_seed,
+            tool_calls_enabled=settings.fake_tool_calls_enabled,
+        )
+    }
     if settings.openai_base_url:
         registry["openai_compat"] = OpenAICompatibleProvider(
             settings.openai_base_url,

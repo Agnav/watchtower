@@ -1,6 +1,12 @@
+from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from taskiq import TaskiqEvents
 from taskiq_redis import ListQueueBroker
 
@@ -12,21 +18,26 @@ from watchtower.webhooks import deliver_webhook_once
 
 broker = ListQueueBroker(url=settings.redis_url, queue_name="watchtower")
 engine: AsyncEngine | None = None
-session_factory: async_sessionmaker | None = None
+session_factory: async_sessionmaker[AsyncSession] | None = None
 provider_registry = build_provider_registry(settings)
 worker_id = f"worker-{uuid4()}"
 
 
 @broker.on_event(TaskiqEvents.WORKER_STARTUP)
-async def start_worker(state) -> None:
+async def start_worker(state: Any) -> None:
     global engine, session_factory
     configure_tracing(settings.otel_exporter_otlp_endpoint)
-    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    engine = create_async_engine(
+        settings.database_url,
+        pool_pre_ping=True,
+        pool_size=settings.database_pool_size,
+        max_overflow=settings.database_pool_max_overflow,
+    )
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
 
 @broker.on_event(TaskiqEvents.WORKER_SHUTDOWN)
-async def stop_worker(state) -> None:
+async def stop_worker(state: Any) -> None:
     global engine, session_factory
     if engine is not None:
         await engine.dispose()
@@ -43,6 +54,7 @@ async def advance_task(run_id: str) -> None:
         session_factory,
         provider_registry,
         worker_id=worker_id,
+        lease_s=settings.worker_lease_s,
     )
 
 

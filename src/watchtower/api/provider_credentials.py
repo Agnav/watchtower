@@ -7,10 +7,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from watchtower.api.auth import AuthenticatedTenant, require_tenant
+from watchtower.api.auth import Principal, require_admin
 from watchtower.api.errors import ApiError
 from watchtower.core.secrets import SecretConfigurationError, encrypt_secret
-from watchtower.db.models import ProviderCredential
+from watchtower.db.models import AuditLog, ProviderCredential
 from watchtower.db.session import get_session
 
 router = APIRouter(prefix="/v1/provider-credentials", tags=["provider credentials"])
@@ -34,7 +34,7 @@ class ProviderCredentialMetadata(BaseModel):
 async def store_provider_credential(
     body: ProviderCredentialInput,
     request: Request,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_admin)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ProviderCredentialMetadata:
     try:
@@ -66,6 +66,15 @@ async def store_provider_credential(
         record.encrypted_secret = encrypted
         record.key_last4 = body.api_key[-4:]
         record.revoked_at = None
+    session.add(
+        AuditLog(
+            tenant_id=tenant.tenant_id,
+            actor_type="human",
+            actor_id=tenant.actor_id,
+            action="credential.changed",
+            target={"provider": body.provider},
+        )
+    )
     await session.commit()
     return ProviderCredentialMetadata(
         id=record.id,
@@ -77,7 +86,7 @@ async def store_provider_credential(
 
 @router.get("", response_model=list[ProviderCredentialMetadata])
 async def list_provider_credentials(
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_admin)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[ProviderCredentialMetadata]:
     records = (
@@ -104,7 +113,7 @@ async def list_provider_credentials(
 @router.delete("/{credential_id}", status_code=204)
 async def revoke_provider_credential(
     credential_id: UUID,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_admin)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> None:
     record = await session.scalar(
@@ -117,4 +126,13 @@ async def revoke_provider_credential(
     if record is None:
         raise ApiError(404, "not_found", "Provider credential not found")
     record.revoked_at = datetime.now(UTC)
+    session.add(
+        AuditLog(
+            tenant_id=tenant.tenant_id,
+            actor_type="human",
+            actor_id=tenant.actor_id,
+            action="credential.revoked",
+            target={"provider": record.provider},
+        )
+    )
     await session.commit()

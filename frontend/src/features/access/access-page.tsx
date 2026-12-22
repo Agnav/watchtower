@@ -1,686 +1,488 @@
-import { useState, type FormEvent } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  Check,
-  Copy,
-  KeyRound,
-  Link2,
-  Plus,
-  RotateCw,
-  ShieldCheck,
-  Unplug,
-  UserRoundPlus,
-} from 'lucide-react'
 
-import { Button } from '@/components/ui/button'
 import { ApiErrorNotice } from '@/components/api-error-notice'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { apiRequest } from '@/lib/api/client'
 import { useConnectionStore } from '@/stores/connection-store'
-import { connectTenant, disconnectTenant } from './connection'
 
-type TenantCreated = {
-  tenant_id: string
+type ApiKey = { id: string; key_prefix: string; created_at: string; revoked_at: string | null }
+type Credential = { id: string; provider: string; key_last4: string; created_at: string }
+type Project = {
+  id: string
   name: string
-  api_key_id: string
-  api_key: string
+  monthly_budget_micros: number | null
+  deleted_at: string | null
 }
-
-type ApiKeyMetadata = {
-  id: string
-  key_prefix: string
-  created_at: string
-  revoked_at: string | null
+type Member = {
+  user_id: string
+  role: 'admin' | 'member'
+  scope: 'all_projects' | 'selected_projects'
+  project_ids: string[]
 }
-
-type ApiKeyCreated = {
-  id: string
-  key_prefix: string
-  api_key: string
-}
-
-type ProviderCredential = {
-  id: string
-  provider: string
-  key_last4: string
-  created_at: string
-}
-
-type OneTimeKey = { label: string; value: string }
-type WebhookSecretMetadata = {
-  configured: boolean
-  key_last4: string | null
-  updated_at: string | null
-}
-type WebhookSecretCreated = WebhookSecretMetadata & { secret: string }
-
-async function copyText(value: string) {
-  await navigator.clipboard.writeText(value)
-}
+type MemberDraft = Pick<Member, 'role' | 'scope' | 'project_ids'>
 
 export function AccessPage() {
   const queryClient = useQueryClient()
-  const tenantApiKey = useConnectionStore((state) => state.tenantApiKey)
-  const [tenantKeyInput, setTenantKeyInput] = useState('')
-  const [adminToken, setAdminToken] = useState('')
-  const [tenantName, setTenantName] = useState('')
-  const [providerName, setProviderName] = useState('gemini')
-  const [providerKey, setProviderKey] = useState('')
-  const [providerKeySaving, setProviderKeySaving] = useState(false)
-  const [providerKeyError, setProviderKeyError] = useState<unknown>(null)
-  const [oneTimeKey, setOneTimeKey] = useState<OneTimeKey | null>(null)
-  const [oneTimeWebhookSecret, setOneTimeWebhookSecret] = useState<string | null>(null)
-  const [webhookSecretCopyComplete, setWebhookSecretCopyComplete] = useState(false)
-  const [copyComplete, setCopyComplete] = useState(false)
-  const [actionError, setActionError] = useState<unknown>(null)
-
+  const projectId = useConnectionStore((state) => state.selectedProjectId)
+  const [provider, setProvider] = useState('openai')
+  const [apiKey, setApiKey] = useState('')
+  const [projectName, setProjectName] = useState('')
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [inviteRole, setInviteRole] = useState<'admin' | 'member'>('member')
+  const [inviteScope, setInviteScope] = useState<'all_projects' | 'selected_projects'>(
+    'all_projects',
+  )
+  const [inviteProjectIds, setInviteProjectIds] = useState<string[]>([])
+  const [memberDrafts, setMemberDrafts] = useState<Record<string, MemberDraft>>({})
+  const [oneTimeKey, setOneTimeKey] = useState<string | null>(null)
+  const [oneTimeWebhook, setOneTimeWebhook] = useState<string | null>(null)
+  const meQuery = useQuery({
+    queryKey: ['me'],
+    queryFn: ({ signal }) => apiRequest<{ role: 'admin' | 'member' }>('/v1/me', { signal }),
+  })
+  const isAdmin = meQuery.data?.role === 'admin'
   const keysQuery = useQuery({
-    queryKey: ['tenant', 'api-keys'],
-    queryFn: ({ signal }) =>
-      apiRequest<ApiKeyMetadata[]>('/v1/api-keys', { signal }, tenantApiKey ?? undefined),
-    enabled: tenantApiKey !== null,
+    queryKey: ['project', projectId, 'api-keys'],
+    queryFn: ({ signal }) => apiRequest<ApiKey[]>('/v1/api-keys', { signal }),
+    enabled: Boolean(projectId && isAdmin),
   })
-
-  const providerCredentialsQuery = useQuery({
-    queryKey: ['tenant', 'provider-credentials'],
-    queryFn: ({ signal }) =>
-      apiRequest<ProviderCredential[]>(
-        '/v1/provider-credentials',
-        { signal },
-        tenantApiKey ?? undefined,
-      ),
-    enabled: tenantApiKey !== null,
+  const credentialsQuery = useQuery({
+    queryKey: ['credentials'],
+    queryFn: ({ signal }) => apiRequest<Credential[]>('/v1/provider-credentials', { signal }),
+    enabled: isAdmin,
   })
-  const webhookSecretQuery = useQuery({
-    queryKey: ['tenant', 'webhook-secret'],
+  const projectsQuery = useQuery({
+    queryKey: ['projects'],
+    queryFn: ({ signal }) => apiRequest<Project[]>('/v1/projects', { signal }),
+  })
+  const membersQuery = useQuery({
+    queryKey: ['members'],
+    queryFn: ({ signal }) => apiRequest<Member[]>('/v1/members', { signal }),
+    enabled: isAdmin,
+  })
+  const webhookQuery = useQuery({
+    queryKey: ['project', projectId, 'webhook-secret'],
     queryFn: ({ signal }) =>
-      apiRequest<WebhookSecretMetadata>(
+      apiRequest<{ configured: boolean; key_last4: string | null }>(
         '/v1/webhook-secret',
         { signal },
-        tenantApiKey ?? undefined,
       ),
-    enabled: tenantApiKey !== null,
+    enabled: Boolean(projectId && isAdmin),
   })
-
-  const tenantMutation = useMutation({
+  const createKey = useMutation({
+    mutationFn: () => apiRequest<{ api_key: string }>('/v1/api-keys', { method: 'POST' }),
+    onSuccess: async (result) => {
+      setOneTimeKey(result.api_key)
+      await queryClient.invalidateQueries({ queryKey: ['project', projectId, 'api-keys'] })
+    },
+  })
+  const revokeKey = useMutation({
+    mutationFn: (id: string) =>
+      apiRequest<void>(`/v1/api-keys/${id}`, { method: 'DELETE' }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['project', projectId, 'api-keys'] }),
+  })
+  const saveCredential = useMutation({
     mutationFn: () =>
-      apiRequest<TenantCreated>(
-        '/v1/admin/tenants',
-        {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${adminToken.trim()}` },
-          body: JSON.stringify({ name: tenantName }),
-        },
-      ),
+      apiRequest<Credential>('/v1/provider-credentials', {
+        method: 'PUT',
+        body: JSON.stringify({ provider, api_key: apiKey }),
+      }),
+    onSuccess: async () => {
+      setApiKey('')
+      await queryClient.invalidateQueries({ queryKey: ['credentials'] })
+    },
   })
-
-  const createKeyMutation = useMutation({
+  const revokeCredential = useMutation({
+    mutationFn: (id: string) =>
+      apiRequest<void>(`/v1/provider-credentials/${id}`, { method: 'DELETE' }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['credentials'] }),
+  })
+  const createProject = useMutation({
     mutationFn: () =>
-      apiRequest<ApiKeyCreated>(
-        '/v1/api-keys',
-        { method: 'POST' },
-        tenantApiKey ?? undefined,
-      ),
+      apiRequest<Project>('/v1/projects', {
+        method: 'POST',
+        body: JSON.stringify({ name: projectName }),
+      }),
+    onSuccess: async () => {
+      setProjectName('')
+      await queryClient.invalidateQueries({ queryKey: ['projects'] })
+      await queryClient.invalidateQueries({ queryKey: ['me'] })
+    },
   })
-
-  const revokeKeyMutation = useMutation({
-    mutationFn: (keyId: string) =>
-      apiRequest<void>(
-        `/v1/api-keys/${encodeURIComponent(keyId)}`,
-        { method: 'DELETE' },
-        tenantApiKey ?? undefined,
-      ),
+  const deleteProject = useMutation({
+    mutationFn: (id: string) => apiRequest<void>(`/v1/projects/${id}`, { method: 'DELETE' }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['projects'] })
+      await queryClient.invalidateQueries({ queryKey: ['me'] })
+    },
   })
-  const rotateWebhookSecretMutation = useMutation({
+  const invite = useMutation({
     mutationFn: () =>
-      apiRequest<WebhookSecretCreated>(
-        '/v1/webhook-secret',
-        { method: 'POST' },
-        tenantApiKey ?? undefined,
-      ),
-    onSuccess: (created) => {
-      setOneTimeWebhookSecret(created.secret)
-      setWebhookSecretCopyComplete(false)
-      void queryClient.invalidateQueries({ queryKey: ['tenant', 'webhook-secret'] })
+      apiRequest('/v1/invitations', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: inviteEmail,
+          role: inviteRole,
+          scope: inviteRole === 'admin' ? 'all_projects' : inviteScope,
+          project_ids: inviteRole === 'member' && inviteScope === 'selected_projects'
+            ? inviteProjectIds
+            : [],
+        }),
+      }),
+    onSuccess: async () => {
+      setInviteEmail('')
+      setInviteProjectIds([])
+      await queryClient.invalidateQueries({ queryKey: ['members'] })
+    },
+  })
+  const updateMember = useMutation({
+    mutationFn: ({ userId, draft }: { userId: string; draft: MemberDraft }) =>
+      apiRequest(`/v1/members/${encodeURIComponent(userId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          role: draft.role,
+          scope: draft.role === 'admin' ? 'all_projects' : draft.scope,
+          project_ids:
+            draft.role === 'member' && draft.scope === 'selected_projects'
+              ? draft.project_ids
+              : [],
+        }),
+      }),
+    onSuccess: async () => {
+      setMemberDrafts({})
+      await queryClient.invalidateQueries({ queryKey: ['members'] })
+    },
+  })
+  const removeMember = useMutation({
+    mutationFn: (userId: string) =>
+      apiRequest<void>(`/v1/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['members'] }),
+  })
+  const rotateWebhook = useMutation({
+    mutationFn: () =>
+      apiRequest<{ secret: string }>('/v1/webhook-secret', { method: 'POST' }),
+    onSuccess: async (result) => {
+      setOneTimeWebhook(result.secret)
+      await queryClient.invalidateQueries({ queryKey: ['project', projectId, 'webhook-secret'] })
     },
   })
 
-  async function handleConnect(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!tenantKeyInput.trim()) return
-    setActionError(null)
-    try {
-      await apiRequest<ApiKeyMetadata[]>('/v1/api-keys', {}, tenantKeyInput.trim())
-      await connectTenant(tenantKeyInput)
-      setTenantKeyInput('')
-      setOneTimeKey(null)
-      setOneTimeWebhookSecret(null)
-      setCopyComplete(false)
-    } catch (error) {
-      setActionError(error)
-    }
-  }
-
-  async function handleDisconnect() {
-    await disconnectTenant()
-    setOneTimeKey(null)
-    setOneTimeWebhookSecret(null)
-    setProviderKey('')
-    setProviderKeyError(null)
-  }
-
-  async function handleStoreProviderKey(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const secret = providerKey.trim()
-    if (!secret) return
-    setProviderKey('')
-    setProviderKeyError(null)
-    setProviderKeySaving(true)
-    try {
-      await apiRequest<ProviderCredential>(
-        '/v1/provider-credentials',
-        {
-          method: 'PUT',
-          body: JSON.stringify({ provider: providerName, api_key: secret }),
-        },
-        tenantApiKey ?? undefined,
-      )
-      await queryClient.invalidateQueries({ queryKey: ['tenant', 'provider-credentials'] })
-    } catch (error) {
-      setProviderKeyError(error)
-    } finally {
-      setProviderKeySaving(false)
-    }
-  }
-
-  async function handleRevokeProviderKey(credentialId: string) {
-    setProviderKeyError(null)
-    if (!window.confirm('Revoke this provider key? Runs using it will no longer be able to use it.')) {
-      return
-    }
-    try {
-      await apiRequest<void>(
-        `/v1/provider-credentials/${encodeURIComponent(credentialId)}`,
-        { method: 'DELETE' },
-        tenantApiKey ?? undefined,
-      )
-      await queryClient.invalidateQueries({ queryKey: ['tenant', 'provider-credentials'] })
-    } catch (error) {
-      setProviderKeyError(error)
-    }
-  }
-
-  async function handleCreateTenant(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setActionError(null)
-    setCopyComplete(false)
-    try {
-      const created = await tenantMutation.mutateAsync()
-      tenantMutation.reset()
-      setOneTimeKey({ label: `First key for ${created.name}`, value: created.api_key })
-      setTenantName('')
-    } catch (error) {
-      setActionError(error)
-    } finally {
-      setAdminToken('')
-    }
-  }
-
-  async function handleCreateKey() {
-    setActionError(null)
-    setCopyComplete(false)
-    try {
-      const created = await createKeyMutation.mutateAsync()
-      createKeyMutation.reset()
-      setOneTimeKey({ label: `New key (${created.key_prefix})`, value: created.api_key })
-      await queryClient.invalidateQueries({ queryKey: ['tenant', 'api-keys'] })
-    } catch (error) {
-      setActionError(error)
-    }
-  }
-
-  async function handleRevoke(keyId: string) {
-    setActionError(null)
-    if (!window.confirm('Revoke this API key? Requests using it will stop working immediately.')) {
-      return
-    }
-    try {
-      await revokeKeyMutation.mutateAsync(keyId)
-      await queryClient.invalidateQueries({ queryKey: ['tenant', 'api-keys'] })
-    } catch (error) {
-      setActionError(error)
-    }
-  }
-
-  async function handleCopyKey() {
-    if (!oneTimeKey) return
-    try {
-      await copyText(oneTimeKey.value)
-      setCopyComplete(true)
-    } catch {
-      setActionError(new Error('Clipboard access is unavailable. Select and copy the key manually.'))
-    }
-  }
-
-  async function handleRotateWebhookSecret() {
-    if (
-      webhookSecretQuery.data?.configured &&
-      !window.confirm(
-        'Rotate the webhook signing secret? New terminal events will use the new secret.',
-      )
-    ) {
-      return
-    }
-    setActionError(null)
-    try {
-      await rotateWebhookSecretMutation.mutateAsync()
-    } catch (error) {
-      setActionError(error)
-    }
-  }
-
-  async function handleCopyWebhookSecret() {
-    if (!oneTimeWebhookSecret) return
-    try {
-      await copyText(oneTimeWebhookSecret)
-      setWebhookSecretCopyComplete(true)
-    } catch {
-      setActionError(
-        new Error('Clipboard access is unavailable. Select and copy the secret manually.'),
-      )
-    }
-  }
-
   return (
-    <section className="max-w-5xl">
-      <p className="mb-2 text-sm font-medium text-blue-800">Identity and credentials</p>
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-semibold tracking-tight text-slate-950">Tenant access</h1>
-          <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
-            Tenant API keys are shown once and held in memory only.
-          </p>
-        </div>
-        {tenantApiKey && (
-          <Button onClick={() => void handleDisconnect()} variant="outline">
-            <Unplug aria-hidden="true" />
-            Disconnect
-          </Button>
-        )}
-      </div>
+    <section className="space-y-6">
+      <header>
+        <p className="mb-2 text-sm font-medium text-blue-800">Organization administration</p>
+        <h1 className="text-3xl font-semibold tracking-tight text-slate-950">Access & settings</h1>
+        <p className="mt-2 text-sm text-slate-600">
+          Organization admins manage provider credentials, project keys, members, and webhooks.
+          Watchtower credits are not exposed here.
+        </p>
+      </header>
+      {createKey.isError && <ApiErrorNotice error={createKey.error} />}
+      {saveCredential.isError && <ApiErrorNotice error={saveCredential.error} />}
+      {createProject.isError && <ApiErrorNotice error={createProject.error} />}
+      {invite.isError && <ApiErrorNotice error={invite.error} />}
+      {updateMember.isError && <ApiErrorNotice error={updateMember.error} />}
+      {removeMember.isError && <ApiErrorNotice error={removeMember.error} />}
 
-      {actionError ? (
-        <div className="mt-5">
-          <ApiErrorNotice error={actionError} />
-        </div>
-      ) : null}
-
-      <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)]">
-        <div className="space-y-5">
+      {isAdmin && (
+        <>
           <Card>
             <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <Link2 aria-hidden="true" className="size-4 text-blue-700" />
-                Connect a tenant
-              </CardTitle>
-              <CardDescription>Use an existing tenant API key for tenant operations.</CardDescription>
+              <CardTitle>Projects</CardTitle>
+              <CardDescription>Archived projects remain available for historical reads.</CardDescription>
             </CardHeader>
-            <CardContent>
-              {tenantApiKey ? (
-                <div className="flex items-start gap-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">
-                  <ShieldCheck aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-                  <div>
-                    <p className="font-medium">Tenant key is active in this tab</p>
-                    <p className="mt-1 font-mono text-xs text-emerald-800">
-                      {tenantApiKey.slice(0, 20)}••••••••••••
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <form className="space-y-3" onSubmit={handleConnect}>
-                  <Label htmlFor="tenant-api-key">Tenant API key</Label>
-                  <Input
-                    autoComplete="off"
-                    id="tenant-api-key"
-                    onChange={(event) => setTenantKeyInput(event.target.value)}
-                    placeholder="ag_live_…"
-                    type="password"
-                    value={tenantKeyInput}
-                  />
-                  <Button className="w-full" disabled={!tenantKeyInput.trim()} type="submit">
-                    <KeyRound aria-hidden="true" />
-                    Connect tenant
-                  </Button>
-                </form>
-              )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <UserRoundPlus aria-hidden="true" className="size-4 text-blue-700" />
-                Create a tenant
-              </CardTitle>
-              <CardDescription>
-                The admin token is sent for this request only and cleared afterward.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <form className="space-y-3" onSubmit={handleCreateTenant}>
-                <div className="space-y-1.5">
-                  <Label htmlFor="tenant-name">Tenant name</Label>
-                  <Input
-                    id="tenant-name"
-                    maxLength={200}
-                    onChange={(event) => setTenantName(event.target.value)}
-                    placeholder="Example workspace"
-                    required
-                    value={tenantName}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="admin-token">Admin token</Label>
-                  <Input
-                    autoComplete="off"
-                    id="admin-token"
-                    onChange={(event) => setAdminToken(event.target.value)}
-                    placeholder="Enter admin token"
-                    required
-                    type="password"
-                    value={adminToken}
-                  />
-                </div>
-                <Button
-                  className="w-full"
-                  disabled={tenantMutation.isPending || !adminToken.trim() || !tenantName.trim()}
-                  type="submit"
-                >
-                  {tenantMutation.isPending ? 'Creating…' : 'Create tenant'}
-                </Button>
-              </form>
-            </CardContent>
-          </Card>
-        </div>
-
-        <Card className="min-h-[260px]">
-          <CardHeader className="flex-row items-start justify-between gap-3">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <KeyRound aria-hidden="true" className="size-4 text-blue-700" />
-                API keys
-              </CardTitle>
-              <CardDescription className="mt-1">
-                {tenantApiKey ? 'Manage keys for the connected tenant.' : 'Connect a tenant to manage its keys.'}
-              </CardDescription>
-            </div>
-            {tenantApiKey && (
-              <Button
-                disabled={createKeyMutation.isPending}
-                onClick={() => void handleCreateKey()}
-                size="sm"
-                variant="outline"
+            <CardContent className="space-y-3">
+              <form
+                className="flex flex-wrap gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  if (projectName.trim()) createProject.mutate()
+                }}
               >
-                <Plus aria-hidden="true" />
-                Issue key
-              </Button>
-            )}
-          </CardHeader>
-          <CardContent>
-            {oneTimeKey && (
-              <div className="mb-4 rounded-lg border border-blue-200 bg-blue-50 p-4">
-                <div className="flex items-center gap-2 text-sm font-medium text-blue-950">
-                  <KeyRound aria-hidden="true" className="size-4" />
-                  {oneTimeKey.label}
+                <Label className="sr-only" htmlFor="project-name">Project name</Label>
+                <Input id="project-name" value={projectName} onChange={(e) => setProjectName(e.target.value)} placeholder="New project name" />
+                <Button disabled={createProject.isPending}>Create project</Button>
+              </form>
+              {projectsQuery.data?.map((project) => (
+                <div className="flex items-center justify-between border-t border-slate-100 pt-3" key={project.id}>
+                  <span className="text-sm text-slate-800">{project.name}{project.deleted_at ? ' · archived' : ''}</span>
+                  {!project.deleted_at && project.name !== 'Default' && (
+                    <Button onClick={() => deleteProject.mutate(project.id)} variant="outline">Archive</Button>
+                  )}
                 </div>
-                <p className="mt-2 break-all rounded-md border border-blue-200 bg-white p-2 font-mono text-xs text-slate-800">
-                  {oneTimeKey.value}
-                </p>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <Button onClick={() => void handleCopyKey()} size="sm">
-                    {copyComplete ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
-                    {copyComplete ? 'Copied' : 'Copy key'}
-                  </Button>
-                  <Button
-                    onClick={() => {
-                      void connectTenant(oneTimeKey.value)
-                      setOneTimeKey(null)
-                      setCopyComplete(false)
-                    }}
-                    size="sm"
-                    variant="outline"
-                  >
-                    Connect with this key
-                  </Button>
-                  <Button
-                    onClick={() => {
-                      setOneTimeKey(null)
-                      setCopyComplete(false)
-                    }}
-                    size="sm"
-                    variant="ghost"
-                  >
-                    Dismiss
-                  </Button>
-                </div>
-                <p className="mt-2 text-xs text-blue-900">
-                  Save it now. Watchtower will not show the full key again.
-                </p>
-              </div>
-            )}
+              ))}
+            </CardContent>
+          </Card>
 
-            {!tenantApiKey && !oneTimeKey && (
-              <div className="flex min-h-36 flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 px-5 text-center">
-                <KeyRound aria-hidden="true" className="size-5 text-slate-400" />
-                <p className="mt-2 text-sm font-medium text-slate-700">No tenant connected</p>
-                <p className="mt-1 text-xs text-slate-500">Connect a key to list or manage tenant credentials.</p>
-              </div>
-            )}
-
-            {tenantApiKey && keysQuery.isPending && (
-              <p className="py-6 text-sm text-slate-500">Loading tenant keys…</p>
-            )}
-            {tenantApiKey && keysQuery.isError && <ApiErrorNotice error={keysQuery.error} />}
-            {tenantApiKey && keysQuery.data && (
-              <ul className="divide-y divide-slate-200">
-                {keysQuery.data.length === 0 && (
-                  <li className="py-6 text-center text-sm text-slate-500">No keys found.</li>
-                )}
-                {keysQuery.data.map((key) => (
-                  <li className="flex flex-wrap items-center justify-between gap-3 py-3" key={key.id}>
-                    <div className="min-w-0">
-                      <p className="font-mono text-sm text-slate-900">{key.key_prefix}••••••••</p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        Created {new Date(key.created_at).toLocaleString()}
-                        {key.revoked_at ? ` · revoked ${new Date(key.revoked_at).toLocaleString()}` : ''}
-                      </p>
-                    </div>
-                    {key.revoked_at ? (
-                      <span className="text-xs text-slate-500">Revoked</span>
-                    ) : key.key_prefix === tenantApiKey?.slice(0, key.key_prefix.length) ? (
-                      <span className="text-xs text-slate-500">Connected key</span>
-                    ) : (
-                      <Button
-                        disabled={revokeKeyMutation.isPending}
-                        onClick={() => void handleRevoke(key.id)}
-                        size="sm"
-                        variant="outline"
-                      >
-                        Revoke
-                      </Button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-      {tenantApiKey && (
-        <Card className="mt-5">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldCheck aria-hidden="true" className="size-4 text-blue-700" />
-              Provider keys
-            </CardTitle>
-            <CardDescription>
-              Store tenant-owned keys for BYOK runs. Full secrets are never shown after saving.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            {providerKeyError ? <ApiErrorNotice error={providerKeyError} /> : null}
-            <form
-              className="grid gap-3 sm:grid-cols-[minmax(140px,0.7fr)_minmax(220px,1fr)_auto] sm:items-end"
-              onSubmit={handleStoreProviderKey}
-            >
-              <div className="space-y-1.5">
-                <Label htmlFor="provider-name">Provider</Label>
-                <select
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                  id="provider-name"
-                  onChange={(event) => setProviderName(event.target.value)}
-                  value={providerName}
-                >
-                  <option value="gemini">Gemini</option>
-                  <option value="openai_compat">OpenAI-compatible</option>
+          <Card>
+            <CardHeader>
+              <CardTitle>Members and invitations</CardTitle>
+              <CardDescription>Invited members can be assigned a role and project scope.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <form
+                className="space-y-3"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  if (
+                    inviteRole === 'admin' ||
+                    inviteScope === 'all_projects' ||
+                    inviteProjectIds.length > 0
+                  ) {
+                    invite.mutate()
+                  }
+                }}
+              >
+                <div className="flex flex-wrap gap-2">
+                <Input aria-label="Invite email" type="email" required value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} placeholder="teammate@example.com" />
+                <select aria-label="Invitation role" className="h-10 rounded-md border border-input bg-background px-3 text-sm" value={inviteRole} onChange={(e) => setInviteRole(e.target.value as 'admin' | 'member')}>
+                  <option value="member">Member</option>
+                  <option value="admin">Admin</option>
                 </select>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="provider-api-key">Provider API key</Label>
-                <Input
-                  autoComplete="off"
-                  id="provider-api-key"
-                  onChange={(event) => setProviderKey(event.target.value)}
-                  placeholder="Enter provider key"
-                  type="password"
-                  value={providerKey}
-                />
-              </div>
-              <Button disabled={providerKeySaving || !providerKey.trim()} type="submit">
-                {providerKeySaving ? 'Saving…' : 'Save provider key'}
-              </Button>
-            </form>
-            {providerCredentialsQuery.isError && (
-              <ApiErrorNotice error={providerCredentialsQuery.error} />
-            )}
-            {providerCredentialsQuery.isPending ? (
-              <p className="py-3 text-sm text-slate-500">Loading provider keys…</p>
-            ) : providerCredentialsQuery.data?.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-sm text-slate-500">
-                No provider keys stored for this tenant.
-              </p>
-            ) : (
-              <ul className="divide-y divide-slate-200">
-                {providerCredentialsQuery.data?.map((credential) => (
-                  <li
-                    className="flex flex-wrap items-center justify-between gap-3 py-3"
-                    key={credential.id}
-                  >
-                    <div>
-                      <p className="font-medium text-sm text-slate-900">
-                        {credential.provider}
-                        <span className="ml-2 font-mono text-xs text-slate-500">
-                          ending in {credential.key_last4}
-                        </span>
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        Added {new Date(credential.created_at).toLocaleString()}
-                      </p>
-                    </div>
-                    <Button
-                      onClick={() => void handleRevokeProviderKey(credential.id)}
-                      size="sm"
-                      variant="outline"
-                    >
-                      Revoke
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
-      )}
-      {tenantApiKey && (
-        <Card className="mt-5">
-          <CardHeader className="flex-row items-start justify-between gap-3">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <ShieldCheck aria-hidden="true" className="size-4 text-blue-700" />
-                Webhook signing secret
-              </CardTitle>
-              <CardDescription className="mt-1">
-                Sign terminal-run callbacks. The secret is shown only when created or rotated.
-              </CardDescription>
-            </div>
-            <Button
-              disabled={rotateWebhookSecretMutation.isPending || webhookSecretQuery.isPending}
-              onClick={() => void handleRotateWebhookSecret()}
-              size="sm"
-              variant="outline"
-            >
-              <RotateCw aria-hidden="true" />
-              {rotateWebhookSecretMutation.isPending
-                ? 'Working…'
-                : webhookSecretQuery.data?.configured
-                  ? 'Rotate secret'
-                  : 'Create secret'}
-            </Button>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {webhookSecretQuery.isError ? (
-              <ApiErrorNotice error={webhookSecretQuery.error} />
-            ) : webhookSecretQuery.isPending ? (
-              <p className="text-sm text-slate-500">Loading webhook secret status…</p>
-            ) : webhookSecretQuery.data?.configured ? (
-              <p className="text-sm text-slate-700">
-                Active secret ending in{' '}
-                <span className="font-mono font-medium">{webhookSecretQuery.data.key_last4}</span>
-                {webhookSecretQuery.data.updated_at
-                  ? ` · rotated ${new Date(webhookSecretQuery.data.updated_at).toLocaleString()}`
-                  : ''}
-              </p>
-            ) : (
-              <p className="text-sm text-slate-600">
-                Create a secret before submitting a run with a callback URL.
-              </p>
-            )}
-            {oneTimeWebhookSecret && (
-              <div className="rounded-lg border border-blue-200 bg-blue-50 p-4">
-                <p className="text-sm font-medium text-blue-950">Save this secret now</p>
-                <p className="mt-2 break-all rounded-md border border-blue-200 bg-white p-2 font-mono text-xs text-slate-800">
-                  {oneTimeWebhookSecret}
-                </p>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <Button onClick={() => void handleCopyWebhookSecret()} size="sm">
-                    {webhookSecretCopyComplete ? (
-                      <Check aria-hidden="true" />
-                    ) : (
-                      <Copy aria-hidden="true" />
-                    )}
-                    {webhookSecretCopyComplete ? 'Copied' : 'Copy secret'}
-                  </Button>
                   <Button
-                    onClick={() => {
-                      setOneTimeWebhookSecret(null)
-                      setWebhookSecretCopyComplete(false)
-                    }}
-                    size="sm"
-                    variant="ghost"
+                    disabled={
+                      invite.isPending ||
+                      (inviteRole === 'member' &&
+                        inviteScope === 'selected_projects' &&
+                        inviteProjectIds.length === 0)
+                    }
                   >
-                    Dismiss
+                    Invite
                   </Button>
                 </div>
-                <p className="mt-2 text-xs text-blue-900">
-                  Watchtower will not show the full secret again after you dismiss it.
-                </p>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+                {inviteRole === 'member' && (
+                  <div className="space-y-2">
+                    <Label htmlFor="invite-scope">Project access</Label>
+                    <select
+                      id="invite-scope"
+                      className="h-10 rounded-md border border-input bg-background px-3 text-sm"
+                      value={inviteScope}
+                      onChange={(event) =>
+                        setInviteScope(event.target.value as 'all_projects' | 'selected_projects')
+                      }
+                    >
+                      <option value="all_projects">All active projects</option>
+                      <option value="selected_projects">Selected projects</option>
+                    </select>
+                    {inviteScope === 'selected_projects' && (
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {projectsQuery.data
+                          ?.filter((project) => !project.deleted_at)
+                          .map((project) => (
+                            <label className="flex items-center gap-2 text-sm" key={project.id}>
+                              <input
+                                type="checkbox"
+                                checked={inviteProjectIds.includes(project.id)}
+                                onChange={(event) =>
+                                  setInviteProjectIds((current) =>
+                                    event.target.checked
+                                      ? [...current, project.id]
+                                      : current.filter((id) => id !== project.id),
+                                  )
+                                }
+                              />
+                              {project.name}
+                            </label>
+                          ))}
+                      </div>
+                    )}
+                    {inviteScope === 'selected_projects' && inviteProjectIds.length === 0 && (
+                      <p className="text-sm text-red-700">Select at least one project.</p>
+                    )}
+                  </div>
+                )}
+              </form>
+              {membersQuery.data?.map((member) => (
+                <MemberAccessRow
+                  key={member.user_id}
+                  member={member}
+                  projects={projectsQuery.data ?? []}
+                  draft={memberDrafts[member.user_id] ?? member}
+                  onChange={(draft) =>
+                    setMemberDrafts((current) => ({ ...current, [member.user_id]: draft }))
+                  }
+                  onSave={(draft) => updateMember.mutate({ userId: member.user_id, draft })}
+                  onRemove={() => {
+                    if (window.confirm(`Remove ${member.user_id} from this organization?`)) {
+                      removeMember.mutate(member.user_id)
+                    }
+                  }}
+                  saving={updateMember.isPending || removeMember.isPending}
+                />
+              ))}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Project API keys</CardTitle>
+              <CardDescription>Keys belong to the selected project and are shown once.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <Button disabled={createKey.isPending || !projectId} onClick={() => createKey.mutate()}>Create API key</Button>
+              {oneTimeKey && <p className="break-all rounded bg-amber-50 p-3 text-sm">{oneTimeKey}</p>}
+              {keysQuery.data?.map((key) => (
+                <div className="flex items-center justify-between border-t border-slate-100 pt-3" key={key.id}>
+                  <code className="text-sm">{key.key_prefix} · {key.revoked_at ? 'revoked' : 'active'}</code>
+                  {!key.revoked_at && <Button onClick={() => revokeKey.mutate(key.id)} variant="outline">Revoke</Button>}
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>BYOK provider credentials</CardTitle>
+              <CardDescription>Provider keys are organization-level, encrypted, and never shown again.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <form className="flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); saveCredential.mutate() }}>
+                <Label className="sr-only" htmlFor="provider">Provider</Label>
+                <Input id="provider" value={provider} onChange={(e) => setProvider(e.target.value)} />
+                <Label className="sr-only" htmlFor="provider-key">Provider key</Label>
+                <Input id="provider-key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Provider API key" />
+                <Button disabled={saveCredential.isPending || !apiKey}>Save credential</Button>
+              </form>
+              {credentialsQuery.data?.map((credential) => (
+                <div className="flex items-center justify-between border-t border-slate-100 pt-3" key={credential.id}>
+                  <span className="text-sm">{credential.provider} · ••••{credential.key_last4}</span>
+                  <Button onClick={() => revokeCredential.mutate(credential.id)} variant="outline">Revoke</Button>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Project webhook signing secret</CardTitle>
+              <CardDescription>Configure a signing secret before submitting callback URLs.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <p className="text-sm text-slate-600">
+                {webhookQuery.data?.configured ? `Configured ·••••${webhookQuery.data.key_last4}` : 'Not configured'}
+              </p>
+              <Button onClick={() => rotateWebhook.mutate()}>Rotate secret</Button>
+              {oneTimeWebhook && <p className="break-all rounded bg-amber-50 p-3 text-sm">{oneTimeWebhook}</p>}
+            </CardContent>
+          </Card>
+        </>
+      )}
+      {!isAdmin && (
+        <Card><CardContent className="pt-6 text-sm text-slate-600">Your member role can work with agents, tools, and runs in projects assigned to you. Organization settings are admin-only.</CardContent></Card>
       )}
     </section>
+  )
+}
+
+function MemberAccessRow({
+  member,
+  projects,
+  draft,
+  onChange,
+  onSave,
+  onRemove,
+  saving,
+}: {
+  member: Member
+  projects: Project[]
+  draft: MemberDraft
+  onChange: (draft: MemberDraft) => void
+  onSave: (draft: MemberDraft) => void
+  onRemove: () => void
+  saving: boolean
+}) {
+  const setRole = (role: MemberDraft['role']) =>
+    onChange({
+      ...draft,
+      role,
+      scope: role === 'admin' ? 'all_projects' : draft.scope,
+      project_ids: role === 'admin' ? [] : draft.project_ids,
+    })
+
+  return (
+    <div className="space-y-3 border-t border-slate-100 pt-3">
+      <p className="break-all text-sm font-medium text-slate-800">{member.user_id}</p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="space-y-1 text-sm text-slate-600">
+          Role
+          <select
+            aria-label={`Role for ${member.user_id}`}
+            className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-slate-900"
+            value={draft.role}
+            onChange={(event) => setRole(event.target.value as MemberDraft['role'])}
+          >
+            <option value="member">Member</option>
+            <option value="admin">Admin</option>
+          </select>
+        </label>
+        {draft.role === 'member' && (
+          <label className="space-y-1 text-sm text-slate-600">
+            Project access
+            <select
+              aria-label={`Project access for ${member.user_id}`}
+              className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-slate-900"
+              value={draft.scope}
+              onChange={(event) =>
+                onChange({
+                  ...draft,
+                  scope: event.target.value as MemberDraft['scope'],
+                  project_ids:
+                    event.target.value === 'all_projects' ? [] : draft.project_ids,
+                })
+              }
+            >
+              <option value="all_projects">All active projects</option>
+              <option value="selected_projects">Selected projects</option>
+            </select>
+          </label>
+        )}
+      </div>
+      {draft.role === 'member' && draft.scope === 'selected_projects' && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {projects
+            .filter((project) => !project.deleted_at)
+            .map((project) => (
+              <label className="flex items-center gap-2 text-sm" key={project.id}>
+                <input
+                  type="checkbox"
+                  checked={draft.project_ids.includes(project.id)}
+                  onChange={(event) =>
+                    onChange({
+                      ...draft,
+                      project_ids: event.target.checked
+                        ? [...draft.project_ids, project.id]
+                        : draft.project_ids.filter((id) => id !== project.id),
+                    })
+                  }
+                />
+                {project.name}
+              </label>
+            ))}
+          {draft.project_ids.length === 0 && (
+            <p className="text-sm text-red-700">Select at least one project before saving.</p>
+          )}
+        </div>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          disabled={
+            saving ||
+            (draft.role === 'member' &&
+              draft.scope === 'selected_projects' &&
+              draft.project_ids.length === 0)
+          }
+          onClick={() => onSave(draft)}
+        >
+          Save access
+        </Button>
+        <Button disabled={saving} onClick={onRemove} variant="outline">
+          Remove member
+        </Button>
+      </div>
+    </div>
   )
 }

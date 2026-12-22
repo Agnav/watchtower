@@ -205,10 +205,10 @@ All endpoints are under `/v1`, authenticate with `Authorization: Bearer <api_key
 ```
 
 ### Tenants and keys
-- `POST /v1/admin/tenants`. **Admin token** (env `ADMIN_TOKEN`). Creates a tenant and returns the first API key **once**.
+- **Superseded:** organization creation and user authentication are handled through WorkOS AuthKit onboarding; no global admin token or public tenant-creation endpoint exists.
 - `POST /v1/api-keys` creates a key (shown once). `DELETE /v1/api-keys/{id}` revokes.
 - `GET /v1/api-keys` lists the tenant's key IDs, prefixes, and revocation state; full keys are never returned again.
-- `POST /v1/admin/tenants/{id}/topup` body `{ "amount_micros": 5000000 }` adds credits (writes a `topup` ledger entry).
+- **Superseded:** credit top-ups are an internal operator concern and are not exposed in the Watchtower console or user API.
 
 ### Provider credentials (BYOK)
 - `PUT /v1/credentials/{provider}` body `{ "api_key": "..." }`. Stored encrypted; only `key_last4` is ever returned.
@@ -269,7 +269,7 @@ Two forms:
 
 ### Usage and admin
 - `GET /v1/usage?from=&to=&group_by=day|model` returns provider cost, platform fees, and run counts.
-- `GET /v1/admin/dead-letter` lists dead-lettered runs. `POST /v1/admin/dead-letter/{run_id}/replay` resets the failed step to `pending` and the run to `queued`.
+- `GET /v1/projects/{project_id}/dead-letters` lists project dead-lettered runs. `POST /v1/projects/{project_id}/dead-letters/{run_id}/replay` resets the failed step to `pending` and the run to `queued`.
 - `GET /healthz`, `GET /readyz`, `GET /metrics` (no auth; bind to an internal port in production).
 
 ### Webhook delivery

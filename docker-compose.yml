@@ -4,18 +4,33 @@ services:
     environment:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
-      WATCHTOWER_ADMIN_TOKEN: ${WATCHTOWER_ADMIN_TOKEN:-local-admin-token}
+      WATCHTOWER_DATABASE_POOL_SIZE: ${WATCHTOWER_DATABASE_POOL_SIZE:-5}
+      WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW: ${WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW:-10}
+      WATCHTOWER_WORKOS_API_KEY: ${WATCHTOWER_WORKOS_API_KEY:-}
+      WATCHTOWER_WORKOS_CLIENT_ID: ${WATCHTOWER_WORKOS_CLIENT_ID:-}
+      WATCHTOWER_WORKOS_REDIRECT_URI: ${WATCHTOWER_WORKOS_REDIRECT_URI:-http://localhost:8000/auth/callback}
+      WATCHTOWER_WORKOS_FRONTEND_URL: ${WATCHTOWER_WORKOS_FRONTEND_URL:-http://localhost:5173/}
+      WATCHTOWER_WORKOS_COOKIE_PASSWORD: ${WATCHTOWER_WORKOS_COOKIE_PASSWORD:-}
+      WATCHTOWER_WORKOS_ISSUER: ${WATCHTOWER_WORKOS_ISSUER:-}
+      WATCHTOWER_WORKOS_JWKS_URL: ${WATCHTOWER_WORKOS_JWKS_URL:-}
+      WATCHTOWER_SESSION_COOKIE_SECURE: ${WATCHTOWER_SESSION_COOKIE_SECURE:-false}
       WATCHTOWER_LOCAL_DEMO: "true"
       WATCHTOWER_MASTER_KEY: ${WATCHTOWER_MASTER_KEY:-}
       WATCHTOWER_MARKUP_BPS: ${WATCHTOWER_MARKUP_BPS:-2000}
-      WATCHTOWER_PLATFORM_FEE_PER_STEP_MICROS: ${WATCHTOWER_PLATFORM_FEE_PER_STEP_MICROS:-1000}
+      WATCHTOWER_PLATFORM_FEE_PER_STEP_MICROS: ${WATCHTOWER_PLATFORM_FEE_PER_STEP_MICROS:-0}
       WATCHTOWER_OPENAI_API_KEY: ${WATCHTOWER_OPENAI_API_KEY:-}
       WATCHTOWER_OPENAI_BASE_URL: ${WATCHTOWER_OPENAI_BASE_URL:-}
       WATCHTOWER_GEMINI_API_KEY: ${WATCHTOWER_GEMINI_API_KEY:-}
       WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT: ${WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
       WATCHTOWER_PAYLOAD_RETENTION_DAYS: ${WATCHTOWER_PAYLOAD_RETENTION_DAYS:-30}
+      WATCHTOWER_SUBMISSION_RATE_LIMIT: ${WATCHTOWER_SUBMISSION_RATE_LIMIT:-60}
+      WATCHTOWER_FAKE_FAILURE_PROBABILITY: ${WATCHTOWER_FAKE_FAILURE_PROBABILITY:-0}
+      WATCHTOWER_FAKE_LATENCY_S: ${WATCHTOWER_FAKE_LATENCY_S:-0}
+      WATCHTOWER_FAKE_SEED: ${WATCHTOWER_FAKE_SEED:-0}
+      WATCHTOWER_FAKE_TOOL_CALLS_ENABLED: ${WATCHTOWER_FAKE_TOOL_CALLS_ENABLED:-false}
+      WATCHTOWER_WORKER_LEASE_S: ${WATCHTOWER_WORKER_LEASE_S:-60}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${WATCHTOWER_API_PORT:-8000}:8000"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -31,6 +46,8 @@ services:
     environment:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
+      WATCHTOWER_DATABASE_POOL_SIZE: ${WATCHTOWER_DATABASE_POOL_SIZE:-5}
+      WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW: ${WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW:-10}
     depends_on:
       postgres:
         condition: service_healthy
@@ -58,6 +75,8 @@ services:
     environment:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
+      WATCHTOWER_DATABASE_POOL_SIZE: ${WATCHTOWER_DATABASE_POOL_SIZE:-5}
+      WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW: ${WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW:-10}
       WATCHTOWER_LOCAL_DEMO: "true"
       WATCHTOWER_MASTER_KEY: ${WATCHTOWER_MASTER_KEY:-}
       WATCHTOWER_MARKUP_BPS: ${WATCHTOWER_MARKUP_BPS:-2000}
@@ -67,6 +86,11 @@ services:
       WATCHTOWER_GEMINI_API_KEY: ${WATCHTOWER_GEMINI_API_KEY:-}
       WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT: ${WATCHTOWER_OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
       WATCHTOWER_PAYLOAD_RETENTION_DAYS: ${WATCHTOWER_PAYLOAD_RETENTION_DAYS:-30}
+      WATCHTOWER_FAKE_FAILURE_PROBABILITY: ${WATCHTOWER_FAKE_FAILURE_PROBABILITY:-0}
+      WATCHTOWER_FAKE_LATENCY_S: ${WATCHTOWER_FAKE_LATENCY_S:-0}
+      WATCHTOWER_FAKE_SEED: ${WATCHTOWER_FAKE_SEED:-0}
+      WATCHTOWER_FAKE_TOOL_CALLS_ENABLED: ${WATCHTOWER_FAKE_TOOL_CALLS_ENABLED:-false}
+      WATCHTOWER_WORKER_LEASE_S: ${WATCHTOWER_WORKER_LEASE_S:-60}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -81,6 +105,8 @@ services:
     environment:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
+      WATCHTOWER_DATABASE_POOL_SIZE: ${WATCHTOWER_DATABASE_POOL_SIZE:-5}
+      WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW: ${WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW:-10}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -93,6 +119,9 @@ services:
     environment:
       WATCHTOWER_DATABASE_URL: postgresql+asyncpg://watchtower:watchtower@postgres:5432/watchtower
       WATCHTOWER_REDIS_URL: redis://redis:6379/0
+      WATCHTOWER_DATABASE_POOL_SIZE: ${WATCHTOWER_DATABASE_POOL_SIZE:-5}
+      WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW: ${WATCHTOWER_DATABASE_POOL_MAX_OVERFLOW:-10}
+      WATCHTOWER_SWEEPER_INTERVAL_S: ${WATCHTOWER_SWEEPER_INTERVAL_S:-15}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -104,6 +133,8 @@ services:
     command: ["uv", "run", "--no-sync", "uvicorn", "watchtower.mock_tools:app", "--host", "0.0.0.0", "--port", "8081"]
     expose:
       - "8081"
+    ports:
+      - "127.0.0.1:${WATCHTOWER_MOCK_TOOLS_PORT:-18081}:8081"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz')"]
       interval: 5s
@@ -116,7 +147,7 @@ services:
       - "4317"
       - "4318"
     ports:
-      - "16686:16686"
+      - "127.0.0.1:${WATCHTOWER_JAEGER_PORT:-16686}:16686"
 
   metrics-exporter:
     build: .
@@ -150,7 +181,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${WATCHTOWER_GRAFANA_PASSWORD:-local-grafana-password}
       GF_AUTH_ANONYMOUS_ENABLED: "false"
     ports:
-      - "3000:3000"
+      - "127.0.0.1:${WATCHTOWER_GRAFANA_PORT:-3000}:3000"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -166,6 +197,8 @@ services:
       POSTGRES_PASSWORD: watchtower
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${WATCHTOWER_POSTGRES_PORT:-15432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U watchtower -d watchtower"]
       interval: 5s

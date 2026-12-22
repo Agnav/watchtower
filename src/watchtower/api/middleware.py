@@ -9,7 +9,14 @@ class RequestSizeLimitMiddleware:
         self.max_bytes = max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != "/v1/runs":
+        path_parts = scope["path"].strip("/").split("/")
+        is_run_submission = (
+            len(path_parts) == 4
+            and path_parts[0] == "v1"
+            and path_parts[1] == "projects"
+            and path_parts[3] == "runs"
+        )
+        if scope["type"] != "http" or scope["method"] != "POST" or not is_run_submission:
             await self.app(scope, receive, send)
             return
 

@@ -1,0 +1,15 @@
+{
+  "system_prompt": "Exercise the idempotent create_ticket tool for chaos recovery tests.",
+  "model_policy": {
+    "mode": "fixed",
+    "provider": "fake",
+    "model": "fake",
+    "max_output_tokens": 128
+  },
+  "tools": ["create_ticket"],
+  "limits": {
+    "max_steps": 6,
+    "max_duration_s": 120
+  },
+  "key_source": "platform"
+}

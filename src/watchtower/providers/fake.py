@@ -1,6 +1,7 @@
 import asyncio
 import random
 from collections.abc import Sequence
+from typing import Any
 
 from watchtower.providers.base import (
     CompletionRequest,
@@ -23,6 +24,7 @@ class FakeProvider:
         failure_at: dict[int, str] | None = None,
         failure_probability: float = 0,
         seed: int = 0,
+        tool_calls_enabled: bool = False,
     ) -> None:
         self._responses = list(responses or [CompletionResponse(text="Fake response")])
         if not self._responses:
@@ -33,6 +35,7 @@ class FakeProvider:
         self.failure_at = failure_at or {}
         self.failure_probability = failure_probability
         self._random = random.Random(seed)
+        self.tool_calls_enabled = tool_calls_enabled
         self.calls = 0
         self.requests: list[CompletionRequest] = []
 
@@ -53,6 +56,28 @@ class FakeProvider:
         if failure_kind is not None:
             raise ProviderError(failure_kind, f"Injected Fake provider failure: {failure_kind}")
 
+        if self.tool_calls_enabled and request.tools and _is_tool_scenario(request):
+            tool_name = str(request.tools[0].get("name", ""))
+            if tool_name == "create_ticket" and not any(
+                message.get("role") == "tool" for message in request.messages
+            ):
+                return CompletionResponse(
+                    text=None,
+                    tool_calls=[
+                        tool_call(
+                            tool_name,
+                            {
+                                "subject": "chaos-test ticket",
+                                "description": "idempotency verification",
+                            },
+                            call_id="chaos-ticket",
+                        )
+                    ],
+                    input_tokens=self.input_tokens,
+                    output_tokens=self.output_tokens,
+                    finish_reason="tool_calls",
+                )
+
         response_index = min(self.calls - 1, len(self._responses) - 1)
         scripted = self._responses[response_index]
         return CompletionResponse(
@@ -64,19 +89,36 @@ class FakeProvider:
         )
 
 
+def _is_tool_scenario(request: CompletionRequest) -> bool:
+    for message in request.messages:
+        content = message.get("content")
+        if (
+            message.get("role") == "user"
+            and isinstance(content, str)
+            and content.startswith("chaos-tool:")
+        ):
+            return True
+    return False
+
+
 class FakeCrashProvider(FakeProvider):
     """Test provider that crashes after a call without returning a result."""
 
-    def __init__(self, *, crash_on_call: int, **kwargs: object) -> None:
+    def __init__(self, *, crash_on_call: int, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.crash_on_call = crash_on_call
 
-    async def complete(self, request: CompletionRequest) -> CompletionResponse:
+    async def complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str | None = None,
+    ) -> CompletionResponse:
         if self.calls + 1 == self.crash_on_call:
             self.calls += 1
             self.requests.append(request)
             raise SimulatedWorkerCrash
-        return await super().complete(request)
+        return await super().complete(request, api_key=api_key)
 
 
 class SimulatedWorkerCrash(BaseException):

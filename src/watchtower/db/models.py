@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     LargeBinary,
     String,
@@ -23,16 +24,10 @@ class Base(DeclarativeBase):
 
 class Tenant(Base):
     __tablename__ = "tenants"
-    __table_args__ = (
-        CheckConstraint("balance_micros >= 0", name="ck_tenants_balance_nonnegative"),
-        CheckConstraint(
-            "max_concurrent_runs > 0",
-            name="ck_tenants_max_concurrent_runs_positive",
-        ),
-    )
-
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
+    workos_org_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_by_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     balance_micros: Mapped[int] = mapped_column(
         BigInteger,
         nullable=False,
@@ -53,11 +48,50 @@ class Tenant(Base):
     webhook_secret_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
     webhook_secret_last4: Mapped[str | None] = mapped_column(String(4))
     webhook_secret_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("balance_micros >= 0", name="ck_tenants_balance_nonnegative"),
+        CheckConstraint("max_concurrent_runs > 0", name="ck_tenants_max_concurrent_runs_positive"),
+    )
+
+
+class Project(Base):
+    __tablename__ = "projects"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name", name="uq_projects_tenant_name"),
+        UniqueConstraint("id", "tenant_id", name="uq_projects_id_tenant"),
+        CheckConstraint("max_concurrent_runs > 0", name="ck_projects_max_concurrent_runs_positive"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    monthly_budget_micros: Mapped[int | None] = mapped_column(BigInteger)
+    submission_rate_limit: Mapped[int] = mapped_column(
+        nullable=False, default=60, server_default="60"
+    )
+    submission_rate_window_s: Mapped[int] = mapped_column(
+        nullable=False, default=60, server_default="60"
+    )
+    max_concurrent_runs: Mapped[int] = mapped_column(
+        nullable=False, default=10, server_default="10"
+    )
+    webhook_secret_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
+    webhook_secret_last4: Mapped[str | None] = mapped_column(String(4))
+    webhook_secret_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class Agent(Base):
     __tablename__ = "agents"
-    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_agents_tenant_name"),)
+    __table_args__ = (
+        UniqueConstraint("project_id", "name", name="uq_agents_project_name"),
+        ForeignKeyConstraint(["project_id", "tenant_id"], ["projects.id", "projects.tenant_id"]),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     tenant_id: Mapped[UUID] = mapped_column(
@@ -65,6 +99,7 @@ class Agent(Base):
         nullable=False,
         index=True,
     )
+    project_id: Mapped[UUID] = mapped_column(nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     latest_version: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(
@@ -97,7 +132,10 @@ class AgentVersion(Base):
 
 class ApiKey(Base):
     __tablename__ = "api_keys"
-    __table_args__ = (Index("ix_api_keys_key_prefix", "key_prefix"),)
+    __table_args__ = (
+        Index("ix_api_keys_key_prefix", "key_prefix"),
+        ForeignKeyConstraint(["project_id", "tenant_id"], ["projects.id", "projects.tenant_id"]),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     tenant_id: Mapped[UUID] = mapped_column(
@@ -105,6 +143,10 @@ class ApiKey(Base):
         nullable=False,
         index=True,
     )
+    project_id: Mapped[UUID] = mapped_column(nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="Default")
+    created_by_user_id: Mapped[str | None] = mapped_column(String(64))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     key_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -118,7 +160,8 @@ class ApiKey(Base):
 class Run(Base):
     __tablename__ = "runs"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "idempotency_key", name="uq_runs_tenant_idempotency"),
+        UniqueConstraint("project_id", "idempotency_key", name="uq_runs_project_idempotency"),
+        ForeignKeyConstraint(["project_id", "tenant_id"], ["projects.id", "projects.tenant_id"]),
         Index("ix_runs_tenant_created", "tenant_id", "created_at"),
     )
 
@@ -127,6 +170,7 @@ class Run(Base):
         ForeignKey("tenants.id", ondelete="CASCADE"),
         nullable=False,
     )
+    project_id: Mapped[UUID] = mapped_column(nullable=False)
     agent_version_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent_versions.id", ondelete="SET NULL"),
     )
@@ -244,6 +288,7 @@ class ModelAttempt(Base):
     __table_args__ = (
         UniqueConstraint("step_id", "attempt", name="uq_model_attempts_step_attempt"),
         Index("ix_model_attempts_tenant_started", "tenant_id", "started_at"),
+        ForeignKeyConstraint(["project_id", "tenant_id"], ["projects.id", "projects.tenant_id"]),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -254,6 +299,7 @@ class ModelAttempt(Base):
     tenant_id: Mapped[UUID] = mapped_column(
         ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
     )
+    project_id: Mapped[UUID] = mapped_column(nullable=False)
     attempt: Mapped[int] = mapped_column(nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -292,6 +338,7 @@ class LedgerEntry(Base):
     tenant_id: Mapped[UUID] = mapped_column(
         ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
     )
+    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"))
     run_id: Mapped[UUID | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
     step_id: Mapped[UUID | None] = mapped_column(ForeignKey("steps.id", ondelete="SET NULL"))
     attempt_id: Mapped[UUID | None] = mapped_column(
@@ -356,9 +403,60 @@ class WebhookDelivery(Base):
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class MemberAccess(Base):
+    __tablename__ = "member_access"
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True
+    )
+    workos_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(32), nullable=False, default="all_projects")
+
+
+class ProjectMember(Base):
+    __tablename__ = "project_members"
+    __table_args__ = (UniqueConstraint("project_id", "workos_user_id"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    workos_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"))
+    actor_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(128), nullable=False)
+    target: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class OnboardingLock(Base):
+    __tablename__ = "onboarding_locks"
+
+    workos_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
+class InvitationAccess(Base):
+    __tablename__ = "invitation_access"
+
+    workos_invitation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"))
+    scope: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+
+
 class Tool(Base):
     __tablename__ = "tools"
-    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_tools_tenant_name"),)
+    __table_args__ = (
+        UniqueConstraint("project_id", "name", name="uq_tools_project_name"),
+        ForeignKeyConstraint(["project_id", "tenant_id"], ["projects.id", "projects.tenant_id"]),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     tenant_id: Mapped[UUID] = mapped_column(
@@ -366,6 +464,7 @@ class Tool(Base):
         nullable=False,
         index=True,
     )
+    project_id: Mapped[UUID] = mapped_column(nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str] = mapped_column(String(2000), nullable=False)
     url: Mapped[str] = mapped_column(String(2048), nullable=False)
