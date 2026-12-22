@@ -203,7 +203,7 @@ async def require_principal(
         accessible: frozenset[UUID] | None = None
     elif access is None:
         accessible = frozenset()
-    elif access is not None and access.scope == "selected_projects":
+    elif access.scope == "selected_projects":
         rows = await session.scalars(
             select(ProjectMember.project_id)
             .join(Project, Project.id == ProjectMember.project_id)
@@ -213,8 +213,10 @@ async def require_principal(
             )
         )
         accessible: frozenset[UUID] | None = frozenset(rows.all())
-    else:
+    elif access.scope == "all_projects":
         accessible = None
+    else:
+        accessible = frozenset()
     return Principal(
         tenant_id=tenant.id,
         actor_type="human",
