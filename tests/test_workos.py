@@ -98,6 +98,7 @@ class FakeWorkOS:
         membership_rows: list[object] | None = None,
         invitation_id: str = "inv-test",
         session_authenticated: bool = True,
+        created_organization_id: str = "org-created",
     ):
         self.user_id = user_id
         self.email = email
@@ -105,6 +106,7 @@ class FakeWorkOS:
         self.membership_rows = membership_rows or []
         self.invitation_id = invitation_id
         self.session_authenticated = session_authenticated
+        self.created_organization_id = created_organization_id
         self.created_organizations: list[tuple[str, str]] = []
         self.added_memberships: list[tuple[str, str, str]] = []
         self.authenticated_codes: list[tuple[str, str | None]] = []
@@ -159,7 +161,7 @@ class FakeWorkOS:
 
     def create_organization(self, *, name: str, user_id: str) -> str:
         self.created_organizations.append((name, user_id))
-        return "org-created"
+        return self.created_organization_id
 
     def add_membership(self, *, user_id: str, organization_id: str, role: str) -> None:
         self.added_memberships.append((user_id, organization_id, role))
@@ -175,7 +177,7 @@ class FakeWorkOS:
 
     def refresh_session(self, *, refresh_token: str, organization_id: str) -> object:
         assert refresh_token == "refresh-test-token"
-        assert organization_id == "org-created"
+        assert organization_id == self.created_organization_id
         return SimpleNamespace(sealed_session="sealed-org-session")
 
     def logout_url(self, *, session_id: str, return_to: str) -> str:
@@ -270,7 +272,11 @@ async def test_concurrent_first_logins_create_one_workos_organization(
 ):
     await migrate_database(service_urls)
     app = create_app(Settings(**service_urls))
-    identity = FakeWorkOS()
+    identity = FakeWorkOS(
+        user_id="user-concurrent",
+        email="concurrent@example.com",
+        created_organization_id="org-concurrent",
+    )
     app.state.identity_provider = identity
 
     async with app.router.lifespan_context(app):
@@ -297,7 +303,7 @@ async def test_concurrent_first_logins_create_one_workos_organization(
             tenants = list(
                 (
                     await session.scalars(
-                        select(Tenant).where(Tenant.created_by_user_id == "user-new")
+                        select(Tenant).where(Tenant.created_by_user_id == "user-concurrent")
                     )
                 ).all()
             )
