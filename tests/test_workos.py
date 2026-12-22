@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -260,6 +261,55 @@ async def test_login_sets_oauth_state_and_callback_onboards_first_user(
     assert identity.added_memberships == [("user-new", "org-created", "admin")]
     assert project is not None and project.name == "Default"
     assert access is not None and access.scope == "all_projects"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_concurrent_first_logins_create_one_workos_organization(
+    service_urls, migrate_database
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    identity = FakeWorkOS()
+    app.state.identity_provider = identity
+
+    async with app.router.lifespan_context(app):
+        async with (
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://api.test") as first,
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://api.test") as second,
+        ):
+            first.cookies.set("watchtower_oauth_state", "state-first")
+            second.cookies.set("watchtower_oauth_state", "state-second")
+            responses = await asyncio.gather(
+                first.get(
+                    "/auth/callback",
+                    params={"code": "first-code", "state": "state-first"},
+                    follow_redirects=False,
+                ),
+                second.get(
+                    "/auth/callback",
+                    params={"code": "second-code", "state": "state-second"},
+                    follow_redirects=False,
+                ),
+            )
+
+        async with app.state.session_factory() as session:
+            tenants = list(
+                (
+                    await session.scalars(
+                        select(Tenant).where(Tenant.created_by_user_id == "user-new")
+                    )
+                ).all()
+            )
+            projects = list(
+                (
+                    await session.scalars(select(Project).where(Project.tenant_id == tenants[0].id))
+                ).all()
+            )
+
+    assert [response.status_code for response in responses] == [303, 303]
+    assert len(identity.created_organizations) == 1
+    assert len(identity.added_memberships) == 1
+    assert len(tenants) == len(projects) == 1
 
 
 @pytest.mark.usefixtures("configured_env")
