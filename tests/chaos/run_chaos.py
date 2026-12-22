@@ -2,23 +2,37 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import os
 import random
+import secrets
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from watchtower.db.models import LedgerEntry, ModelAttempt, ModelPrice, Run, Step, Tenant
+from watchtower.api.auth import KEY_PREFIX_LENGTH
+from watchtower.core.secrets import encrypt_secret
+from watchtower.db.models import (
+    ApiKey,
+    LedgerEntry,
+    ModelAttempt,
+    ModelPrice,
+    Project,
+    ProviderCredential,
+    Run,
+    Step,
+    Tenant,
+    Tool,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
-ADMIN_TOKEN = "m6-chaos-local-admin"
-INITIAL_CREDIT_MICROS = 1_000_000_000
 TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -59,7 +73,7 @@ def compose_env(seed: int, base_port: int) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
-            "WATCHTOWER_ADMIN_TOKEN": ADMIN_TOKEN,
+            "WATCHTOWER_MASTER_KEY": base64.b64encode(b"c" * 32).decode(),
             "WATCHTOWER_LOCAL_DEMO": "true",
             "WATCHTOWER_SUBMISSION_RATE_LIMIT": "100000",
             "WATCHTOWER_FAKE_FAILURE_PROBABILITY": "0.05",
@@ -83,54 +97,73 @@ async def create_workload(
     database_url: str,
     run_count: int,
     seed: int,
+    master_key: str,
 ) -> tuple[list[UUID], UUID, str]:
-    async with httpx.AsyncClient(base_url=base_url, timeout=20) as client:
-        admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-        tenant_response = await client.post(
-            "/v1/admin/tenants",
-            headers=admin,
-            json={"name": f"m6-chaos-{seed}"},
-        )
-        tenant_response.raise_for_status()
-        tenant = tenant_response.json()
-        tenant_id = UUID(tenant["tenant_id"])
-        tenant_auth = {"Authorization": f"Bearer {tenant['api_key']}"}
-
-        top_up = await client.post(
-            f"/v1/admin/tenants/{tenant_id}/top-ups",
-            headers=admin,
-            json={"amount_micros": INITIAL_CREDIT_MICROS, "reason": "M6 chaos run"},
-        )
-        top_up.raise_for_status()
-        tool_response = await client.post(
-            "/v1/tools",
-            headers=tenant_auth,
-            json={
-                "name": "create_ticket",
-                "description": "Create an idempotent chaos-test ticket",
-                "url": "http://mock-tools:8081/tools/create_ticket",
-                "input_schema": TOOL_SCHEMA,
-            },
-        )
-        tool_response.raise_for_status()
+    tenant_id = uuid4()
+    project_id = uuid4()
+    api_key = f"ag_live_{secrets.token_urlsafe(32)}"
+    tool_auth = {"Authorization": f"Bearer {api_key}"}
+    prefix = api_key[:KEY_PREFIX_LENGTH]
 
     engine = create_async_engine(database_url)
     async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-        tenant_row = await session.get(Tenant, tenant_id)
-        assert tenant_row is not None
-        tenant_row.max_concurrent_runs = run_count
+        tenant = Tenant(
+            id=tenant_id,
+            name=f"chaos-{seed}",
+            workos_org_id=f"org_{uuid4().hex}",
+            created_by_user_id="chaos-harness",
+        )
+        session.add(tenant)
+        await session.flush()
+        session.add(
+            Project(
+                id=project_id,
+                tenant_id=tenant_id,
+                name="Default",
+                max_concurrent_runs=run_count,
+                submission_rate_limit=run_count,
+            )
+        )
+        await session.flush()
+        session.add_all(
+            [
+                ApiKey(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    name="chaos harness",
+                    key_prefix=prefix,
+                    key_hash=hashlib.sha256(api_key.encode()).hexdigest(),
+                ),
+                ProviderCredential(
+                    tenant_id=tenant_id,
+                    provider="fake",
+                    encrypted_secret=encrypt_secret("chaos-fake-provider-key", master_key),
+                    key_last4="-key",
+                ),
+                Tool(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    name="create_ticket",
+                    description="Create an idempotent chaos-test ticket",
+                    url="http://mock-tools:8081/tools/create_ticket",
+                    input_schema=TOOL_SCHEMA,
+                    auth_type="none",
+                ),
+            ]
+        )
         fake_price = await session.get(ModelPrice, UUID(int=0))
         if fake_price is None:
-            fake_price = ModelPrice(
-                id=UUID(int=0),
-                provider="fake",
-                model="fake",
-                tier="test",
-                priority=0,
-                input_micros_per_1k=100,
-                output_micros_per_1k=200,
+            session.add(
+                ModelPrice(
+                    id=UUID(int=0),
+                    provider="fake",
+                    model="fake",
+                    tier="test",
+                    priority=0,
+                    input_micros_per_1k=100,
+                    output_micros_per_1k=200,
+                )
             )
-            session.add(fake_price)
         else:
             fake_price.enabled = True
         await session.commit()
@@ -147,9 +180,9 @@ async def create_workload(
         async with semaphore:
             async with httpx.AsyncClient(base_url=base_url, timeout=20) as client:
                 response = await client.post(
-                    "/v1/runs",
+                    f"/v1/projects/{project_id}/runs",
                     headers={
-                        **tenant_auth,
+                        **tool_auth,
                         "Idempotency-Key": f"m6-chaos-{seed}-{index}",
                     },
                     json=payload,
@@ -158,7 +191,7 @@ async def create_workload(
                 return UUID(response.json()["run_id"])
 
     run_ids = await asyncio.gather(*(submit(index) for index in range(run_count)))
-    return run_ids, tenant_id, tenant_auth["Authorization"]
+    return run_ids, tenant_id, tool_auth["Authorization"]
 
 
 async def disrupt_workers(project: str, env: dict[str, str], seed: int) -> None:
@@ -343,6 +376,7 @@ async def run_repetition(repetition: int, run_count: int, timeout_s: float) -> d
             database_url,
             run_count,
             8100 + repetition,
+            env["WATCHTOWER_MASTER_KEY"],
         )
         disruption = asyncio.create_task(disrupt_workers(project, env, 8100 + repetition))
         stats = await assert_invariants(

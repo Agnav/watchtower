@@ -5,18 +5,18 @@ import asyncio
 import json
 import os
 import time
-from datetime import UTC, datetime
 from uuid import UUID
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from watchtower.db.models import ModelAttempt, ModelPrice, Run, Step, Tenant
+from watchtower.db.models import ModelAttempt, Project, Run, Step
 from watchtower.engine.billing import Price, calculate_cost
 
-ADMIN_TOKEN = os.getenv("WATCHTOWER_ADMIN_TOKEN", "local-admin-token")
 BASE_URL = os.getenv("WATCHTOWER_BASE_URL", "http://127.0.0.1:8000")
+PROJECT_ID = os.getenv("WATCHTOWER_PROJECT_ID")
+API_KEY = os.getenv("WATCHTOWER_API_KEY")
 DATABASE_URL = os.getenv(
     "WATCHTOWER_DATABASE_URL",
     "postgresql+asyncpg://watchtower:watchtower@127.0.0.1:15432/watchtower",
@@ -32,57 +32,18 @@ def percentile(values: list[float], quantile: float) -> float:
 
 
 async def run_benchmark(run_count: int) -> dict[str, object]:
-    tenant_credentials: list[tuple[UUID, dict[str, str]]] = []
-    async with httpx.AsyncClient(base_url=BASE_URL, timeout=30) as client:
-        admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-        for index in range(min(50, run_count)):
-            created = await client.post(
-                "/v1/admin/tenants",
-                headers=admin,
-                json={"name": (f"m6-benchmark-{datetime.now(UTC).timestamp():.0f}-{index}")},
-            )
-            created.raise_for_status()
-            tenant = created.json()
-            tenant_id = UUID(tenant["tenant_id"])
-            auth = {"Authorization": f"Bearer {tenant['api_key']}"}
-            top_up = await client.post(
-                f"/v1/admin/tenants/{tenant_id}/top-ups",
-                headers=admin,
-                json={"amount_micros": 100_000_000, "reason": "M6 benchmark"},
-            )
-            top_up.raise_for_status()
-            tenant_credentials.append((tenant_id, auth))
+    if not PROJECT_ID or not API_KEY:
+        raise ValueError("Set WATCHTOWER_PROJECT_ID and WATCHTOWER_API_KEY for the benchmark")
+    project_id = UUID(PROJECT_ID)
+    auth = {"Authorization": f"Bearer {API_KEY}"}
 
     engine = create_async_engine(DATABASE_URL)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     async with session_factory() as session:
-        for tenant_id, _ in tenant_credentials:
-            tenant_row = await session.get(Tenant, tenant_id)
-            assert tenant_row is not None
-            tenant_row.max_concurrent_runs = run_count
-        fake_price = await session.scalar(
-            select(ModelPrice).where(
-                ModelPrice.provider == "fake",
-                ModelPrice.model == "fake",
-            )
-        )
-        if fake_price is None:
-            session.add(
-                ModelPrice(
-                    id=UUID(int=0),
-                    provider="fake",
-                    model="fake",
-                    tier="benchmark",
-                    priority=0,
-                    input_micros_per_1k=100,
-                    output_micros_per_1k=200,
-                )
-            )
-        else:
-            fake_price.enabled = True
-            fake_price.tier = "benchmark"
-            fake_price.input_micros_per_1k = 100
-            fake_price.output_micros_per_1k = 200
+        project = await session.get(Project, project_id)
+        if project is None or project.deleted_at is not None:
+            raise ValueError("WATCHTOWER_PROJECT_ID must identify an active project")
+        project.max_concurrent_runs = run_count
         await session.commit()
     await engine.dispose()
 
@@ -95,12 +56,11 @@ async def run_benchmark(run_count: int) -> dict[str, object]:
     start = time.perf_counter()
 
     async def submit(index: int) -> None:
-        tenant_id, auth = tenant_credentials[index % len(tenant_credentials)]
         async with semaphore:
             submitted_at = time.perf_counter()
             response = await client.post(
-                "/v1/runs",
-                headers={**auth, "Idempotency-Key": f"m6-bench-{tenant_id}-{index}"},
+                f"/v1/projects/{project_id}/runs",
+                headers={**auth, "Idempotency-Key": f"m6-bench-{project_id}-{index}"},
                 json={"input": f"benchmark request {index}"},
             )
             response.raise_for_status()
@@ -169,9 +129,9 @@ async def run_benchmark(run_count: int) -> dict[str, object]:
             input_tokens=800,
             output_tokens=150,
             price=price,
-            key_source="platform",
-            markup_bps=2_000,
-            platform_fee_micros=1_000,
+            key_source="tenant",
+            markup_bps=0,
+            platform_fee_micros=0,
         ).billed_micros
         for name, price in price_rates.items()
     }
@@ -179,9 +139,9 @@ async def run_benchmark(run_count: int) -> dict[str, object]:
         input_tokens=3_000,
         output_tokens=150,
         price=price_rates["balanced"],
-        key_source="platform",
-        markup_bps=2_000,
-        platform_fee_micros=1_000,
+        key_source="tenant",
+        markup_bps=0,
+        platform_fee_micros=0,
     ).billed_micros
 
     return {
@@ -194,8 +154,7 @@ async def run_benchmark(run_count: int) -> dict[str, object]:
         "sampled_model_steps": len(step_overheads),
         "routing_cost_comparison": {
             "method": (
-                "Fake price table; 800 input and 150 output tokens; managed key; "
-                "20% markup; $0.001 platform fee per successful model step."
+                "Fake price table; 800 input and 150 output tokens; BYOK provider cost only."
             ),
             "rates_micros_per_1k": {
                 name: {
