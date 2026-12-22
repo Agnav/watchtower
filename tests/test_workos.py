@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import create_test_workspace, install_test_human_auth
+from conftest import create_test_workspace
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
@@ -364,11 +364,10 @@ async def test_invitation_callback_applies_only_invited_project_access(
 
 @pytest.mark.usefixtures("configured_env")
 async def test_admin_invitation_is_scoped_to_projects_in_its_organization(
-    service_urls, migrate_database
+    service_urls, migrate_database, monkeypatch
 ):
     await migrate_database(service_urls)
     app = create_app(Settings(**service_urls))
-    install_test_human_auth(app)
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(
@@ -397,9 +396,19 @@ async def test_admin_invitation_is_scoped_to_projects_in_its_organization(
                 ]
             )
             app.state.identity_provider = identity
+
+            async def fake_verify(_request, token: str) -> dict[str, object]:
+                assert token == "workos-access-token"
+                return {
+                    "sub": "test-user",
+                    "org_id": org_id,
+                    "role": "admin",
+                }
+
+            monkeypatch.setattr("watchtower.api.auth._verify_human_token", fake_verify)
+            client.cookies.set("wos_session", "sealed-test-session")
             invited = await client.post(
                 "/v1/invitations",
-                headers={"X-Tenant-ID": str(tenant_id)},
                 json={
                     "email": "project-member@example.com",
                     "role": "member",
@@ -409,7 +418,6 @@ async def test_admin_invitation_is_scoped_to_projects_in_its_organization(
             )
             foreign_project = await client.post(
                 "/v1/invitations",
-                headers={"X-Tenant-ID": str(tenant_id)},
                 json={
                     "email": "not-in-this-org@example.com",
                     "role": "member",
