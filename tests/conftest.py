@@ -2,16 +2,21 @@ import asyncio
 import hashlib
 import os
 import secrets
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import Depends, Request
 from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from testcontainers.postgres import PostgresContainer
 from testcontainers.redis import RedisContainer
 
 from watchtower.api.auth import KEY_PREFIX_LENGTH
+from watchtower.api.auth import Principal, require_principal
 from watchtower.db.models import ApiKey, Project, Tenant
+from watchtower.db.session import get_session
 
 
 async def create_test_workspace(
@@ -62,6 +67,56 @@ async def create_test_workspace(
 
 def project_path(auth: dict[str, str], resource: str) -> str:
     return f"/v1/projects/{auth['X-Test-Project-ID']}{resource}"
+
+
+class FakeIdentityProvider:
+    def memberships(
+        self, *, user_id: str | None = None, organization_id: str | None = None
+    ) -> list[object]:
+        if user_id is None or organization_id is None:
+            return []
+        return [
+            SimpleNamespace(
+                id=f"membership-{user_id}",
+                user_id=user_id,
+                organization_id=organization_id,
+                status="active",
+                role=SimpleNamespace(slug="admin"),
+                roles=[],
+            )
+        ]
+
+
+def install_test_human_auth(app: object) -> None:
+    app.state.identity_provider = FakeIdentityProvider()
+
+    async def test_principal(
+        request: Request,
+        session: AsyncSession = Depends(get_session),
+    ) -> Principal:
+        tenant_header = request.headers.get("X-Tenant-ID")
+        project_header = request.path_params.get("project_id")
+        tenant_id = UUID(tenant_header) if tenant_header else None
+        project_id = UUID(project_header) if isinstance(project_header, str) else None
+        if tenant_id is None and project_id is not None:
+            tenant_id = await session.scalar(
+                select(Project.tenant_id).where(Project.id == project_id)
+            )
+        if tenant_id is None:
+            raise RuntimeError("test request is missing its test organization")
+        tenant = await session.get(Tenant, tenant_id)
+        if tenant is None:
+            raise RuntimeError("test organization does not exist")
+        return Principal(
+            tenant_id=tenant.id,
+            actor_type="human",
+            actor_id="test-user",
+            role="admin",
+            accessible_project_ids=None,
+            project_id=project_id,
+        )
+
+    app.dependency_overrides[require_principal] = test_principal
 
 
 @pytest.fixture(scope="session")

@@ -192,12 +192,14 @@ async def require_admin(
     provider = request.app.state.identity_provider
     if provider is None:
         raise ApiError(503, "identity_unavailable", "WorkOS is not configured")
-    memberships = await run_in_threadpool(
-        provider.memberships, user_id=principal.actor_id
-    )
     tenant = await session.get(Tenant, principal.tenant_id)
     if tenant is None:
         raise ApiError(403, "membership_required", "Organization membership is unavailable")
+    memberships = await run_in_threadpool(
+        provider.memberships,
+        user_id=principal.actor_id,
+        organization_id=tenant.workos_org_id,
+    )
     is_active_admin = any(
         getattr(membership, "organization_id", None) == tenant.workos_org_id
         and (

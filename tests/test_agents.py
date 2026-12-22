@@ -8,18 +8,8 @@ from sqlalchemy import select
 from watchtower.config import Settings
 from watchtower.db.models import AgentVersion, Run
 from watchtower.main import create_app
-
-ADMIN_TOKEN = "test-admin-token"
+from conftest import create_test_workspace, install_test_human_auth, project_path
 MASTER_KEY = base64.b64encode(b"m" * 32).decode()
-
-
-async def create_tenant(client: AsyncClient, name: str) -> dict[str, str]:
-    response = await client.post(
-        "/v1/admin/tenants",
-        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
-        json={"name": name},
-    )
-    return {"Authorization": f"Bearer {response.json()['api_key']}"}
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -28,12 +18,13 @@ async def test_agent_versions_are_immutable_and_runs_keep_resolved_snapshot(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN, master_key=MASTER_KEY))
+    app = create_app(Settings(**service_urls, master_key=MASTER_KEY))
+    install_test_human_auth(app)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            auth = await create_tenant(client, "saved-agent-owner")
+            auth = await create_test_workspace(client, "saved-agent-owner")
             tool = await client.post(
-                "/v1/tools",
+                project_path(auth, "/tools"),
                 headers=auth,
                 json={
                     "name": "lookup_order",
@@ -46,7 +37,7 @@ async def test_agent_versions_are_immutable_and_runs_keep_resolved_snapshot(
             assert tool.status_code == 201
 
             first = await client.post(
-                "/v1/agents/support/versions",
+                project_path(auth, "/agents/support/versions"),
                 headers=auth,
                 json={
                     "system_prompt": "Use the first prompt",
@@ -62,7 +53,7 @@ async def test_agent_versions_are_immutable_and_runs_keep_resolved_snapshot(
             assert "secret" not in definition
 
             accepted = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth | {"Idempotency-Key": "saved-run-1"},
                 json={"agent": "support", "input": "Where is my order?"},
             )
@@ -70,7 +61,7 @@ async def test_agent_versions_are_immutable_and_runs_keep_resolved_snapshot(
             run_id = UUID(accepted.json()["run_id"])
 
             second = await client.post(
-                "/v1/agents/support/versions",
+                project_path(auth, "/agents/support/versions"),
                 headers=auth,
                 json={
                     "system_prompt": "Use the second prompt",
@@ -82,16 +73,18 @@ async def test_agent_versions_are_immutable_and_runs_keep_resolved_snapshot(
             assert second.json()["version"] == 2
 
             replay = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth | {"Idempotency-Key": "saved-run-1"},
                 json={"agent": "support", "input": "Where is my order?"},
             )
             assert replay.status_code == 202
             assert replay.json()["run_id"] == str(run_id)
 
-            listed = await client.get("/v1/agents", headers=auth)
+            listed = await client.get(project_path(auth, "/agents"), headers=auth)
             assert listed.json() == [{"name": "support", "latest_version": 2}]
-            old = await client.get("/v1/agents/support/versions/1", headers=auth)
+            old = await client.get(
+                project_path(auth, "/agents/support/versions/1"), headers=auth
+            )
             assert old.json() == first_version
 
             async with app.state.session_factory() as session:
@@ -111,21 +104,24 @@ async def test_agent_tools_are_tenant_scoped_and_saved_runs_reject_overrides(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            auth = await create_tenant(client, "agent-owner")
-            other_auth = await create_tenant(client, "agent-reader")
+            auth = await create_test_workspace(client, "agent-owner")
+            other_auth = await create_test_workspace(client, "agent-reader")
             publish = await client.post(
-                "/v1/agents/private/versions",
+                project_path(auth, "/agents/private/versions"),
                 headers=auth,
                 json={"system_prompt": "private"},
             )
             assert publish.status_code == 201
-            hidden = await client.get("/v1/agents/private/versions/1", headers=other_auth)
+            hidden = await client.get(
+                project_path(other_auth, "/agents/private/versions/1"), headers=other_auth
+            )
             assert hidden.status_code == 404
             override = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth,
                 json={
                     "agent": "private",
