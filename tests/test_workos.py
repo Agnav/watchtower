@@ -6,7 +6,6 @@ from conftest import create_test_workspace, install_test_human_auth
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from watchtower.api.auth import Principal, require_principal
 from watchtower.config import Settings
 from watchtower.db.models import (
     InvitationAccess,
@@ -36,6 +35,7 @@ class FakeWorkOS:
         self.created_organizations: list[tuple[str, str]] = []
         self.added_memberships: list[tuple[str, str, str]] = []
         self.authenticated_codes: list[tuple[str, str | None]] = []
+        self.sent_invitations: list[dict[str, str]] = []
         self.client = SimpleNamespace(
             user_management=SimpleNamespace(load_sealed_session=self.load_sealed_session)
         )
@@ -97,6 +97,19 @@ class FakeWorkOS:
         return f"https://auth.example.test/logout?return_to={return_to}"
 
     def invitation(self, invitation_token: str) -> object:
+        return SimpleNamespace(id=self.invitation_id)
+
+    def send_invitation(
+        self, *, email: str, organization_id: str, role: str, inviter_user_id: str
+    ) -> object:
+        self.sent_invitations.append(
+            {
+                "email": email,
+                "organization_id": organization_id,
+                "role": role,
+                "inviter_user_id": inviter_user_id,
+            }
+        )
         return SimpleNamespace(id=self.invitation_id)
 
 
@@ -286,7 +299,76 @@ async def test_invitation_callback_applies_only_invited_project_access(
 
 
 @pytest.mark.usefixtures("configured_env")
-async def test_project_listing_hides_projects_outside_member_scope(service_urls, migrate_database):
+async def test_admin_invitation_is_scoped_to_projects_in_its_organization(
+    service_urls, migrate_database
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            workspace = await create_test_workspace(client, "invitation-owner")
+            tenant_id = UUID(workspace["X-Tenant-ID"])
+            default_project_id = UUID(workspace["X-Test-Project-ID"])
+            second_project_id = uuid4()
+            async with app.state.session_factory() as session:
+                tenant = await session.get(Tenant, tenant_id)
+                assert tenant is not None
+                org_id = tenant.workos_org_id
+                session.add(Project(id=second_project_id, tenant_id=tenant_id, name="Second"))
+                await session.commit()
+
+            identity = FakeWorkOS(
+                membership_rows=[
+                    SimpleNamespace(
+                        id="admin-membership",
+                        user_id="test-user",
+                        organization_id=org_id,
+                        status="active",
+                        role=SimpleNamespace(slug="admin"),
+                    )
+                ]
+            )
+            app.state.identity_provider = identity
+            invited = await client.post(
+                "/v1/invitations",
+                headers={"X-Tenant-ID": str(tenant_id)},
+                json={
+                    "email": "project-member@example.com",
+                    "role": "member",
+                    "scope": "selected_projects",
+                    "project_ids": [str(default_project_id), str(second_project_id)],
+                },
+            )
+            foreign_project = await client.post(
+                "/v1/invitations",
+                headers={"X-Tenant-ID": str(tenant_id)},
+                json={
+                    "email": "not-in-this-org@example.com",
+                    "role": "member",
+                    "scope": "selected_projects",
+                    "project_ids": [str(uuid4())],
+                },
+            )
+            async with app.state.session_factory() as session:
+                access = await session.get(InvitationAccess, "inv-test")
+
+    assert invited.status_code == 201
+    assert invited.json()["scope"] == "selected_projects"
+    assert access is not None
+    assert set(access.project_ids) == {str(default_project_id), str(second_project_id)}
+    assert foreign_project.status_code == 404
+    assert len(identity.sent_invitations) == 1
+    assert identity.sent_invitations[0]["organization_id"] == org_id
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_project_listing_and_run_access_follow_workos_member_scope(
+    service_urls, migrate_database, monkeypatch
+):
     await migrate_database(service_urls)
     app = create_app(Settings(**service_urls))
     tenant_id = uuid4()
@@ -316,23 +398,30 @@ async def test_project_listing_hides_projects_outside_member_scope(service_urls,
             )
             await session.commit()
 
-        install_test_human_auth(app)
+        app.state.identity_provider = FakeWorkOS(user_id="member")
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://api.test"
         ) as client:
-            auth = {"X-Tenant-ID": str(tenant_id)}
-            app.dependency_overrides[require_principal] = lambda: Principal(
-                tenant_id=tenant_id,
-                actor_type="human",
-                actor_id="member",
-                role="member",
-                accessible_project_ids=frozenset({allowed_project_id}),
-            )
-            response = await client.get("/v1/projects", headers=auth)
+
+            async def fake_verify(_request, token: str) -> dict[str, object]:
+                assert token == "workos-access-token"
+                return {
+                    "sub": "member",
+                    "org_id": "org-scoped",
+                    "role": "member",
+                }
+
+            monkeypatch.setattr("watchtower.api.auth._verify_human_token", fake_verify)
+            client.cookies.set("wos_session", "sealed-test-session")
+            response = await client.get("/v1/projects")
+            allowed_runs = await client.get(f"/v1/projects/{allowed_project_id}/runs")
+            hidden_runs = await client.get(f"/v1/projects/{hidden_project_id}/runs")
 
     assert response.status_code == 200
     assert [project["id"] for project in response.json()] == [str(allowed_project_id)]
     assert str(hidden_project_id) not in response.text
+    assert allowed_runs.status_code == 200
+    assert hidden_runs.status_code == 404
 
 
 @pytest.mark.usefixtures("configured_env")
