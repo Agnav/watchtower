@@ -38,6 +38,8 @@ class FakeWorkOS:
         self.added_memberships: list[tuple[str, str, str]] = []
         self.authenticated_codes: list[tuple[str, str | None]] = []
         self.sent_invitations: list[dict[str, str]] = []
+        self.updated_memberships: list[tuple[str, str]] = []
+        self.removed_memberships: list[str] = []
         self.client = SimpleNamespace(
             user_management=SimpleNamespace(load_sealed_session=self.load_sealed_session)
         )
@@ -123,6 +125,20 @@ class FakeWorkOS:
             }
         )
         return SimpleNamespace(id=self.invitation_id)
+
+    def update_membership_role(self, *, membership_id: str, role: str) -> None:
+        self.updated_memberships.append((membership_id, role))
+        for membership in self.membership_rows:
+            if getattr(membership, "id", None) == membership_id:
+                membership.role = SimpleNamespace(slug=role)
+
+    def remove_membership(self, membership_id: str) -> None:
+        self.removed_memberships.append(membership_id)
+        self.membership_rows = [
+            membership
+            for membership in self.membership_rows
+            if getattr(membership, "id", None) != membership_id
+        ]
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -435,6 +451,86 @@ async def test_admin_invitation_is_scoped_to_projects_in_its_organization(
     assert foreign_project.status_code == 404
     assert len(identity.sent_invitations) == 1
     assert identity.sent_invitations[0]["organization_id"] == org_id
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_admin_can_update_and_remove_a_project_scoped_member(
+    service_urls, migrate_database, monkeypatch
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            workspace = await create_test_workspace(client, "member-management")
+            tenant_id = UUID(workspace["X-Tenant-ID"])
+            project_id = uuid4()
+            async with app.state.session_factory() as session:
+                tenant = await session.get(Tenant, tenant_id)
+                assert tenant is not None
+                org_id = tenant.workos_org_id
+                session.add(Project(id=project_id, tenant_id=tenant_id, name="Selected"))
+                await session.commit()
+
+            identity = FakeWorkOS(
+                membership_rows=[
+                    SimpleNamespace(
+                        id="admin-membership",
+                        user_id="test-user",
+                        organization_id=org_id,
+                        status="active",
+                        role=SimpleNamespace(slug="admin"),
+                    ),
+                    SimpleNamespace(
+                        id="member-membership",
+                        user_id="member-user",
+                        organization_id=org_id,
+                        status="active",
+                        role=SimpleNamespace(slug="member"),
+                    ),
+                ]
+            )
+            app.state.identity_provider = identity
+
+            async def fake_verify(_request, token: str) -> dict[str, object]:
+                assert token == "workos-access-token"
+                return {
+                    "sub": "test-user",
+                    "org_id": org_id,
+                    "role": "admin",
+                }
+
+            monkeypatch.setattr("watchtower.api.auth._verify_human_token", fake_verify)
+            client.cookies.set("wos_session", "sealed-test-session")
+            updated = await client.patch(
+                "/v1/members/member-user",
+                json={
+                    "scope": "selected_projects",
+                    "project_ids": [str(project_id)],
+                },
+            )
+            removed = await client.delete("/v1/members/member-user")
+            async with app.state.session_factory() as session:
+                access = await session.get(MemberAccess, (tenant_id, "member-user"))
+                assignments = list(
+                    (
+                        await session.scalars(
+                            select(ProjectMember).where(
+                                ProjectMember.workos_user_id == "member-user"
+                            )
+                        )
+                    ).all()
+                )
+
+    assert updated.status_code == 200
+    assert updated.json()["scope"] == "selected_projects"
+    assert identity.updated_memberships == []
+    assert removed.status_code == 204
+    assert identity.removed_memberships == ["member-membership"]
+    assert access is None
+    assert assignments == []
 
 
 @pytest.mark.usefixtures("configured_env")
