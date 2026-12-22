@@ -1,0 +1,368 @@
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import pytest
+from conftest import create_test_workspace, install_test_human_auth
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+
+from watchtower.api.auth import Principal, require_principal
+from watchtower.config import Settings
+from watchtower.db.models import (
+    InvitationAccess,
+    MemberAccess,
+    Project,
+    ProjectMember,
+    Tenant,
+)
+from watchtower.main import create_app
+
+
+class FakeWorkOS:
+    def __init__(
+        self,
+        *,
+        user_id: str = "user-new",
+        email: str = "new@example.com",
+        organization_id: str | None = None,
+        membership_rows: list[object] | None = None,
+        invitation_id: str = "inv-test",
+    ):
+        self.user_id = user_id
+        self.email = email
+        self.organization_id = organization_id
+        self.membership_rows = membership_rows or []
+        self.invitation_id = invitation_id
+        self.created_organizations: list[tuple[str, str]] = []
+        self.added_memberships: list[tuple[str, str, str]] = []
+        self.authenticated_codes: list[tuple[str, str | None]] = []
+        self.client = SimpleNamespace(
+            user_management=SimpleNamespace(load_sealed_session=self.load_sealed_session)
+        )
+
+    def load_sealed_session(self, *, sealed_session: str, cookie_password: str | None) -> object:
+        assert sealed_session == "sealed-test-session"
+        return SimpleNamespace(
+            authenticate=lambda: SimpleNamespace(authenticated=True),
+            unseal_data=lambda _sealed, _password: {"access_token": "workos-access-token"},
+        )
+
+    def login_url(self, *, state: str) -> str:
+        return f"https://auth.example.test/login?state={state}"
+
+    def authenticate(self, *, code: str, invitation_token: str | None) -> object:
+        self.authenticated_codes.append((code, invitation_token))
+        return SimpleNamespace(
+            user=SimpleNamespace(id=self.user_id, email=self.email),
+            organization_id=self.organization_id,
+            sealed_session="sealed-test-session",
+            refresh_token="refresh-test-token",
+        )
+
+    def memberships(
+        self, *, user_id: str | None = None, organization_id: str | None = None
+    ) -> list[object]:
+        return [
+            membership
+            for membership in self.membership_rows
+            if (user_id is None or getattr(membership, "user_id", None) == user_id)
+            and (
+                organization_id is None
+                or getattr(membership, "organization_id", None) == organization_id
+            )
+        ]
+
+    def create_organization(self, *, name: str, user_id: str) -> str:
+        self.created_organizations.append((name, user_id))
+        return "org-created"
+
+    def add_membership(self, *, user_id: str, organization_id: str, role: str) -> None:
+        self.added_memberships.append((user_id, organization_id, role))
+        self.membership_rows.append(
+            SimpleNamespace(
+                id="membership-created",
+                user_id=user_id,
+                organization_id=organization_id,
+                status="active",
+                role=SimpleNamespace(slug=role),
+            )
+        )
+
+    def refresh_session(self, *, refresh_token: str, organization_id: str) -> object:
+        assert refresh_token == "refresh-test-token"
+        assert organization_id == "org-created"
+        return SimpleNamespace(sealed_session="sealed-org-session")
+
+    def logout_url(self, *, session_id: str, return_to: str) -> str:
+        return f"https://auth.example.test/logout?return_to={return_to}"
+
+    def invitation(self, invitation_token: str) -> object:
+        return SimpleNamespace(id=self.invitation_id)
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_login_sets_oauth_state_and_callback_onboards_first_user(
+    service_urls, migrate_database
+):
+    await migrate_database(service_urls)
+    app = create_app(
+        Settings(
+            **service_urls,
+            workos_frontend_url="http://console.test/",
+            session_cookie_secure=True,
+        )
+    )
+    identity = FakeWorkOS()
+    app.state.identity_provider = identity
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="https://api.test"
+        ) as client:
+            login = await client.get("/auth/login")
+            state = client.cookies["watchtower_oauth_state"]
+            assert login.status_code == 302
+            assert "state=" in login.headers["location"]
+            assert "httponly" in login.headers["set-cookie"].lower()
+            assert "secure" in login.headers["set-cookie"].lower()
+
+            callback = await client.get(
+                "/auth/callback",
+                params={"code": "auth-code", "state": state},
+                follow_redirects=False,
+            )
+            assert callback.status_code == 303, callback.text
+
+        async with app.state.session_factory() as session:
+            tenant = await session.scalar(
+                select(Tenant).where(Tenant.workos_org_id == "org-created")
+            )
+            assert tenant is not None
+            project = await session.scalar(select(Project).where(Project.tenant_id == tenant.id))
+            access = await session.get(MemberAccess, (tenant.id, "user-new"))
+
+    assert callback.status_code == 303
+    assert callback.headers["location"] == "http://console.test/"
+    assert "wos_session=sealed-org-session" in callback.headers["set-cookie"]
+    assert "watchtower_oauth_state" in callback.headers.get("set-cookie", "")
+    assert identity.authenticated_codes == [("auth-code", None)]
+    assert identity.created_organizations == [("new's organization", "user-new")]
+    assert identity.added_memberships == [("user-new", "org-created", "admin")]
+    assert project is not None and project.name == "Default"
+    assert access is not None and access.scope == "all_projects"
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_callback_rejects_mismatched_oauth_state(service_urls, migrate_database):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    identity = FakeWorkOS()
+    app.state.identity_provider = identity
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            client.cookies.set("watchtower_oauth_state", "expected")
+            response = await client.get(
+                "/auth/callback",
+                params={"code": "auth-code", "state": "wrong"},
+            )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_oauth_state"
+    assert identity.authenticated_codes == []
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_sealed_workos_session_authenticates_the_me_endpoint(
+    service_urls, migrate_database, monkeypatch
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    app.state.identity_provider = FakeWorkOS()
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            workspace = await create_test_workspace(client, "session-owner")
+            tenant_id = workspace["X-Tenant-ID"]
+            async with app.state.session_factory() as session:
+                tenant = await session.get(Tenant, UUID(tenant_id))
+                assert tenant is not None
+                organization_id = tenant.workos_org_id
+
+            async def fake_verify(_request, token: str) -> dict[str, object]:
+                assert token == "workos-access-token"
+                return {
+                    "sub": "test-user",
+                    "org_id": organization_id,
+                    "role": "admin",
+                }
+
+            monkeypatch.setattr("watchtower.api.auth._verify_human_token", fake_verify)
+            client.cookies.set("wos_session", "sealed-test-session")
+            response = await client.get("/v1/me")
+
+    assert response.status_code == 200
+    assert response.json()["user_id"] == "test-user"
+    assert response.json()["organization_name"] == "session-owner"
+    assert response.json()["projects"] == [
+        {"id": workspace["X-Test-Project-ID"], "name": "Default"}
+    ]
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_invitation_callback_applies_only_invited_project_access(
+    service_urls, migrate_database
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    tenant_id = uuid4()
+    first_project_id = uuid4()
+    second_project_id = uuid4()
+    async with app.router.lifespan_context(app):
+        async with app.state.session_factory() as session:
+            tenant = Tenant(
+                id=tenant_id,
+                name="invited org",
+                workos_org_id="org-invited",
+                created_by_user_id="owner",
+            )
+            session.add(tenant)
+            await session.flush()
+            session.add_all(
+                [
+                    Project(id=first_project_id, tenant_id=tenant_id, name="Allowed"),
+                    Project(id=second_project_id, tenant_id=tenant_id, name="Hidden"),
+                    InvitationAccess(
+                        workos_invitation_id="inv-test",
+                        tenant_id=tenant_id,
+                        scope="selected_projects",
+                        project_ids=[str(first_project_id)],
+                    ),
+                ]
+            )
+            await session.commit()
+
+        identity = FakeWorkOS(
+            user_id="invitee",
+            email="invitee@example.com",
+            organization_id="org-invited",
+        )
+        app.state.identity_provider = identity
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            client.cookies.set("watchtower_oauth_state", "valid-state")
+            callback = await client.get(
+                "/auth/callback",
+                params={
+                    "code": "invite-code",
+                    "state": "valid-state",
+                    "invitation_token": "invite-token",
+                },
+                follow_redirects=False,
+            )
+
+        async with app.state.session_factory() as session:
+            access = await session.get(MemberAccess, (tenant_id, "invitee"))
+            project_members = list(
+                (
+                    await session.scalars(
+                        select(ProjectMember).where(ProjectMember.workos_user_id == "invitee")
+                    )
+                ).all()
+            )
+            invitation_access = await session.get(InvitationAccess, "inv-test")
+
+    assert callback.status_code == 303
+    assert identity.authenticated_codes == [("invite-code", "invite-token")]
+    assert access is not None and access.scope == "selected_projects"
+    assert [membership.project_id for membership in project_members] == [first_project_id]
+    assert invitation_access is None
+    assert second_project_id not in {membership.project_id for membership in project_members}
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_project_listing_hides_projects_outside_member_scope(service_urls, migrate_database):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    tenant_id = uuid4()
+    allowed_project_id = uuid4()
+    hidden_project_id = uuid4()
+    async with app.router.lifespan_context(app):
+        async with app.state.session_factory() as session:
+            tenant = Tenant(
+                id=tenant_id,
+                name="scoped org",
+                workos_org_id="org-scoped",
+                created_by_user_id="owner",
+            )
+            session.add(tenant)
+            await session.flush()
+            session.add_all(
+                [
+                    Project(id=allowed_project_id, tenant_id=tenant_id, name="Allowed"),
+                    Project(id=hidden_project_id, tenant_id=tenant_id, name="Hidden"),
+                    MemberAccess(
+                        tenant_id=tenant_id,
+                        workos_user_id="member",
+                        scope="selected_projects",
+                    ),
+                    ProjectMember(project_id=allowed_project_id, workos_user_id="member"),
+                ]
+            )
+            await session.commit()
+
+        install_test_human_auth(app)
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            auth = {"X-Tenant-ID": str(tenant_id)}
+            app.dependency_overrides[require_principal] = lambda: Principal(
+                tenant_id=tenant_id,
+                actor_type="human",
+                actor_id="member",
+                role="member",
+                accessible_project_ids=frozenset({allowed_project_id}),
+            )
+            response = await client.get("/v1/projects", headers=auth)
+
+    assert response.status_code == 200
+    assert [project["id"] for project in response.json()] == [str(allowed_project_id)]
+    assert str(hidden_project_id) not in response.text
+
+
+@pytest.mark.usefixtures("configured_env")
+async def test_admin_authorization_does_not_accept_an_admin_from_another_org(
+    service_urls, migrate_database
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            workspace = await create_test_workspace(client, "membership-check")
+            app.state.identity_provider = FakeWorkOS(
+                membership_rows=[
+                    SimpleNamespace(
+                        id="foreign-membership",
+                        user_id="test-user",
+                        organization_id="org-not-this-tenant",
+                        status="active",
+                        role=SimpleNamespace(slug="admin"),
+                    )
+                ]
+            )
+            response = await client.get(
+                "/v1/members",
+                headers={"X-Tenant-ID": workspace["X-Tenant-ID"]},
+            )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "admin_required"
