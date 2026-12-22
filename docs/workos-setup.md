@@ -55,6 +55,9 @@ Use HTTPS and secure cookies in production. Do not expose the WorkOS API key,
 cookie password, or `WATCHTOWER_MASTER_KEY` to the frontend. The console keeps
 no bearer token or tenant API key in browser storage.
 
-Membership changes made in WorkOS affect authentication after the current
-session/token is refreshed. For emergency revocation, also revoke the user's
-WorkOS sessions from the WorkOS dashboard.
+Every authenticated human request checks the user's active membership in the
+selected WorkOS organization. Membership removal or deactivation therefore
+blocks subsequent requests even while the user's signed session remains
+unexpired. If WorkOS membership lookup is unavailable, human requests fail
+closed with an identity-unavailable response. For emergency revocation, also
+revoke the user's WorkOS sessions from the WorkOS dashboard.

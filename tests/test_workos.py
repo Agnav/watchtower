@@ -193,7 +193,8 @@ async def test_sealed_workos_session_authenticates_the_me_endpoint(
 ):
     await migrate_database(service_urls)
     app = create_app(Settings(**service_urls))
-    app.state.identity_provider = FakeWorkOS()
+    identity = FakeWorkOS()
+    app.state.identity_provider = identity
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(
@@ -205,6 +206,14 @@ async def test_sealed_workos_session_authenticates_the_me_endpoint(
                 tenant = await session.get(Tenant, UUID(tenant_id))
                 assert tenant is not None
                 organization_id = tenant.workos_org_id
+            identity.membership_rows.append(
+                SimpleNamespace(
+                    user_id="test-user",
+                    organization_id=organization_id,
+                    status="active",
+                    role=SimpleNamespace(slug="admin"),
+                )
+            )
 
             async def fake_verify(_request, token: str) -> dict[str, object]:
                 assert token == "workos-access-token"
@@ -398,7 +407,18 @@ async def test_project_listing_and_run_access_follow_workos_member_scope(
             )
             await session.commit()
 
-        app.state.identity_provider = FakeWorkOS(user_id="member")
+        identity = FakeWorkOS(
+            user_id="member",
+            membership_rows=[
+                SimpleNamespace(
+                    user_id="member",
+                    organization_id="org-scoped",
+                    status="active",
+                    role=SimpleNamespace(slug="member"),
+                )
+            ],
+        )
+        app.state.identity_provider = identity
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://api.test"
         ) as client:
@@ -416,42 +436,59 @@ async def test_project_listing_and_run_access_follow_workos_member_scope(
             response = await client.get("/v1/projects")
             allowed_runs = await client.get(f"/v1/projects/{allowed_project_id}/runs")
             hidden_runs = await client.get(f"/v1/projects/{hidden_project_id}/runs")
+            identity.membership_rows.clear()
+            revoked_runs = await client.get(f"/v1/projects/{allowed_project_id}/runs")
 
     assert response.status_code == 200
     assert [project["id"] for project in response.json()] == [str(allowed_project_id)]
     assert str(hidden_project_id) not in response.text
     assert allowed_runs.status_code == 200
     assert hidden_runs.status_code == 404
+    assert revoked_runs.status_code == 403
+    assert revoked_runs.json()["error"]["code"] == "membership_required"
 
 
 @pytest.mark.usefixtures("configured_env")
 async def test_admin_authorization_does_not_accept_an_admin_from_another_org(
-    service_urls, migrate_database
+    service_urls, migrate_database, monkeypatch
 ):
     await migrate_database(service_urls)
     app = create_app(Settings(**service_urls))
-    install_test_human_auth(app)
+    app.state.identity_provider = FakeWorkOS(
+        membership_rows=[
+            SimpleNamespace(
+                id="foreign-membership",
+                user_id="test-user",
+                organization_id="org-not-this-tenant",
+                status="active",
+                role=SimpleNamespace(slug="admin"),
+            )
+        ]
+    )
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://api.test"
         ) as client:
             workspace = await create_test_workspace(client, "membership-check")
-            app.state.identity_provider = FakeWorkOS(
-                membership_rows=[
-                    SimpleNamespace(
-                        id="foreign-membership",
-                        user_id="test-user",
-                        organization_id="org-not-this-tenant",
-                        status="active",
-                        role=SimpleNamespace(slug="admin"),
-                    )
-                ]
-            )
+            async with app.state.session_factory() as session:
+                tenant = await session.get(Tenant, UUID(workspace["X-Tenant-ID"]))
+                assert tenant is not None
+                organization_id = tenant.workos_org_id
+
+            async def fake_verify(_request, token: str) -> dict[str, object]:
+                assert token == "workos-access-token"
+                return {
+                    "sub": "test-user",
+                    "org_id": organization_id,
+                    "role": "admin",
+                }
+
+            monkeypatch.setattr("watchtower.api.auth._verify_human_token", fake_verify)
+            client.cookies.set("wos_session", "sealed-test-session")
             response = await client.get(
                 "/v1/members",
-                headers={"X-Tenant-ID": workspace["X-Tenant-ID"]},
             )
 
     assert response.status_code == 403
-    assert response.json()["error"]["code"] == "admin_required"
+    assert response.json()["error"]["code"] == "membership_required"

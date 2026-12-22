@@ -41,6 +41,50 @@ def bearer_token(request: Request) -> str | None:
     return None
 
 
+def _membership_role(membership: object) -> str | None:
+    role_slug = getattr(membership, "role_slug", None)
+    if isinstance(role_slug, str):
+        return role_slug
+    role = getattr(membership, "role", None)
+    role_slug = getattr(role, "slug", None)
+    if isinstance(role_slug, str):
+        return role_slug
+    roles = getattr(membership, "roles", None) or []
+    for item in roles:
+        role_slug = getattr(item, "slug", None)
+        if isinstance(role_slug, str):
+            return role_slug
+    return None
+
+
+async def _active_membership(
+    request: Request, *, user_id: str, organization_id: str
+) -> object | None:
+    provider = request.app.state.identity_provider
+    if provider is None:
+        raise ApiError(503, "identity_unavailable", "WorkOS is not configured")
+    try:
+        memberships = await run_in_threadpool(
+            provider.memberships,
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+    except Exception as error:
+        raise ApiError(
+            503, "identity_unavailable", "Could not verify WorkOS organization membership"
+        ) from error
+    return next(
+        (
+            item
+            for item in memberships
+            if getattr(item, "user_id", None) == user_id
+            and getattr(item, "organization_id", None) == organization_id
+            and getattr(item, "status", None) == "active"
+        ),
+        None,
+    )
+
+
 async def _verify_human_token(request: Request, token: str) -> dict[str, object]:
     settings = request.app.state.settings
     jwks = request.app.state.jwks_client
@@ -148,6 +192,10 @@ async def require_principal(
     tenant = await session.scalar(select(Tenant).where(Tenant.workos_org_id == workos_org_id))
     if tenant is None:
         raise ApiError(403, "organization_not_provisioned", "Organization is not set up")
+    membership = await _active_membership(request, user_id=user_id, organization_id=workos_org_id)
+    if membership is None:
+        raise ApiError(403, "membership_required", "An active organization membership is required")
+    role = _membership_role(membership) or role
     if role not in {"admin", "member"}:
         raise ApiError(403, "invalid_role", "WorkOS membership role is not supported")
     access = await session.get(MemberAccess, (tenant.id, user_id))
@@ -183,38 +231,10 @@ async def require_human(
 
 
 async def require_admin(
-    request: Request,
     principal: Annotated[Principal, Depends(require_human)],
-    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Principal:
     if principal.role != "admin":
         raise ApiError(403, "admin_required", "Organization admin access is required")
-    provider = request.app.state.identity_provider
-    if provider is None:
-        raise ApiError(503, "identity_unavailable", "WorkOS is not configured")
-    tenant = await session.get(Tenant, principal.tenant_id)
-    if tenant is None:
-        raise ApiError(403, "membership_required", "Organization membership is unavailable")
-    memberships = await run_in_threadpool(
-        provider.memberships,
-        user_id=principal.actor_id,
-        organization_id=tenant.workos_org_id,
-    )
-    is_active_admin = any(
-        getattr(membership, "organization_id", None) == tenant.workos_org_id
-        and (
-            getattr(membership, "role_slug", None) == "admin"
-            or getattr(getattr(membership, "role", None), "slug", None) == "admin"
-            or any(
-                getattr(role, "slug", None) == "admin"
-                for role in (getattr(membership, "roles", None) or [])
-            )
-        )
-        and getattr(membership, "status", "active") == "active"
-        for membership in memberships
-    )
-    if not is_active_admin:
-        raise ApiError(403, "admin_required", "Active organization admin membership required")
     return principal
 
 
