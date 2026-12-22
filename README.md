@@ -192,9 +192,10 @@ persisted jittered backoff (`WATCHTOWER_MAX_MODEL_ATTEMPTS`,
 `WATCHTOWER_RETRY_BASE_S`, and `WATCHTOWER_RETRY_CAP_S`); tool retries use
 `WATCHTOWER_MAX_TOOL_ATTEMPTS`. Provider circuit breakers are in-process per
 worker, so separate workers may make independent probe decisions.
-Administrators can inspect exhausted model retries at
-`GET /v1/admin/dead-letters` and replay one with an `Idempotency-Key` at
-`POST /v1/admin/dead-letters/{run_id}/replay`.
+Project administrators can inspect exhausted model retries at
+`GET /v1/projects/{project_id}/dead-letters` and replay one with an
+`Idempotency-Key` at
+`POST /v1/projects/{project_id}/dead-letters/{run_id}/replay`.
 
 ## Use the operator console
 

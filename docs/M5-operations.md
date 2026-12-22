@@ -2,7 +2,8 @@
 
 ## Signed run webhooks
 
-Create or rotate a tenant signing secret with `POST /v1/webhook-secret`. The
+Create or rotate a project signing secret with
+`POST /v1/projects/{project_id}/webhook-secret`. The
 response includes the new secret exactly once; store it securely. `GET
 /v1/webhook-secret` returns configuration metadata only. A run submission may
 include `webhook_url` after a secret has been configured. The URL is immutable
@@ -23,7 +24,7 @@ Retries retain the event ID and body but use a fresh timestamp and signature.
 An admin replay creates a new event ID. Delivery retries timeouts and non-2xx
 responses up to eight attempts; polling remains authoritative if delivery is
 exhausted. Admins can inspect status and safe error metadata at
-`GET /v1/admin/webhook-deliveries`.
+`GET /v1/projects/{project_id}/webhook-deliveries`.
 
 ## Traces, metrics, and retention
 
