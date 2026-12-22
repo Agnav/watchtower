@@ -44,6 +44,7 @@ async def run_benchmark(run_count: int) -> dict[str, object]:
         if project is None or project.deleted_at is not None:
             raise ValueError("WATCHTOWER_PROJECT_ID must identify an active project")
         project.max_concurrent_runs = run_count
+        project.submission_rate_limit = run_count
         await session.commit()
     await engine.dispose()
 
