@@ -39,7 +39,9 @@ credentials.
 - Users arriving through an invitation join the inviter's organization. The
   invitation's Watchtower project scope is applied after successful acceptance.
 - Organization membership and role are managed by WorkOS. Watchtower stores
-  project-access assignments locally.
+  project-access assignments locally. An active non-admin without an explicit
+  Watchtower access record sees no projects; invitation tokens not recorded by
+  Watchtower are rejected.
 - Projects own agents, tools, runs, API keys, webhook secrets, budgets, and
   execution limits. Provider credentials and the internal credit ledger remain
   organization-level. BYOK provider usage is not subject to a Watchtower

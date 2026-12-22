@@ -201,6 +201,8 @@ async def require_principal(
     access = await session.get(MemberAccess, (tenant.id, user_id))
     if role == "admin":
         accessible: frozenset[UUID] | None = None
+    elif access is None:
+        accessible = frozenset()
     elif access is not None and access.scope == "selected_projects":
         rows = await session.scalars(
             select(ProjectMember.project_id)

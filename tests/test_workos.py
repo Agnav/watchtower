@@ -379,6 +379,47 @@ async def test_invitation_callback_applies_only_invited_project_access(
 
 
 @pytest.mark.usefixtures("configured_env")
+async def test_callback_rejects_invitation_without_local_scope_record(
+    service_urls, migrate_database
+):
+    await migrate_database(service_urls)
+    app = create_app(Settings(**service_urls))
+    tenant_id = uuid4()
+    organization_id = f"org-{uuid4().hex}"
+    async with app.router.lifespan_context(app):
+        async with app.state.session_factory() as session:
+            session.add(
+                Tenant(
+                    id=tenant_id,
+                    name="organization",
+                    workos_org_id=organization_id,
+                    created_by_user_id="owner",
+                )
+            )
+            await session.commit()
+        app.state.identity_provider = FakeWorkOS(
+            user_id="invitee",
+            email="invitee@example.com",
+            organization_id=organization_id,
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://api.test"
+        ) as client:
+            client.cookies.set("watchtower_oauth_state", "valid-state")
+            response = await client.get(
+                "/auth/callback",
+                params={
+                    "code": "invite-code",
+                    "state": "valid-state",
+                    "invitation_token": "unknown-invite",
+                },
+            )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "invalid_invitation"
+
+
+@pytest.mark.usefixtures("configured_env")
 async def test_admin_invitation_is_scoped_to_projects_in_its_organization(
     service_urls, migrate_database, monkeypatch
 ):
@@ -597,6 +638,20 @@ async def test_project_listing_and_run_access_follow_workos_member_scope(
             hidden_runs = await client.get(f"/v1/projects/{hidden_project_id}/runs")
             identity.membership_rows.clear()
             revoked_runs = await client.get(f"/v1/projects/{allowed_project_id}/runs")
+            identity.membership_rows.append(
+                SimpleNamespace(
+                    user_id="member",
+                    organization_id="org-scoped",
+                    status="active",
+                    role=SimpleNamespace(slug="member"),
+                )
+            )
+            async with app.state.session_factory() as session:
+                access = await session.get(MemberAccess, (tenant_id, "member"))
+                assert access is not None
+                await session.delete(access)
+                await session.commit()
+            no_access_projects = await client.get("/v1/projects")
 
     assert response.status_code == 200
     assert [project["id"] for project in response.json()] == [str(allowed_project_id)]
@@ -605,6 +660,8 @@ async def test_project_listing_and_run_access_follow_workos_member_scope(
     assert hidden_runs.status_code == 404
     assert revoked_runs.status_code == 403
     assert revoked_runs.json()["error"]["code"] == "membership_required"
+    assert no_access_projects.status_code == 200
+    assert no_access_projects.json() == []
 
 
 @pytest.mark.usefixtures("configured_env")
