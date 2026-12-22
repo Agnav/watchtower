@@ -4,8 +4,8 @@
 
 Create or rotate a project signing secret with
 `POST /v1/projects/{project_id}/webhook-secret`. The
-response includes the new secret exactly once; store it securely. `GET
-/v1/webhook-secret` returns configuration metadata only. A run submission may
+response includes the new secret exactly once; store it securely.
+`GET /v1/projects/{project_id}/webhook-secret` returns configuration metadata only. A run submission may
 include `webhook_url` after a secret has been configured. The URL is immutable
 for that run and is checked using the same outbound destination policy as tools.
 
@@ -16,7 +16,7 @@ byte-for-byte stable across retries. Each attempt sends:
 - `X-Watchtower-Timestamp`: Unix timestamp in seconds for this attempt.
 - `X-Watchtower-Signature`: `v1=` followed by the lowercase hex HMAC-SHA256.
 
-To verify, compute HMAC-SHA256 with the tenant secret over the ASCII timestamp,
+To verify, compute HMAC-SHA256 with the project secret over the ASCII timestamp,
 a literal period (`.`), and the exact raw HTTP request body bytes. Compare the
 hex digest to the signature using a constant-time comparison. Reject stale
 timestamps according to the receiver's tolerance and deduplicate event IDs.

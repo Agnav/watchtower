@@ -49,7 +49,7 @@ Delivery guarantees are intentionally not described as exactly-once:
 | Tool response is lost after the remote side effect | The retry uses the same `Idempotency-Key`; the tool service must return the original operation. |
 | Provider returns a transient error | Persisted retry/backoff runs before fallback or terminal failure. |
 | Webhook times out or returns non-2xx | The durable delivery retries up to eight times; admins can inspect exhaustion and clients can poll the run. |
-| Tenant credits or run budget are exhausted | Reservation is rejected before dispatch; balances are guarded against going negative. |
+| Project budget is exhausted | Reservation is rejected before dispatch. |
 | Payload retention expires | Eligible payloads are cleared while status, accounting, traces, and required replay/delivery data remain. |
 
 ## Start the local stack
@@ -173,14 +173,10 @@ credentials, set `WATCHTOWER_OPENAI_API_KEY` with
 output-token limits and token-usage reporting match the configured billing
 prices. These endpoints are trusted deployment configuration.
 
-Tenants can save a provider key with `PUT /v1/provider-credentials`:
-
-```sh
-curl -X PUT http://localhost:8000/v1/provider-credentials \
-  -H 'Authorization: Bearer <TENANT_API_KEY>' \
-  -H 'Content-Type: application/json' \
-  -d '{"provider":"gemini","api_key":"<TENANT_PROVIDER_KEY>"}'
-```
+Organization admins can save a provider key with `PUT /v1/provider-credentials`
+using their WorkOS session. The console's **Access & settings** page provides
+the supported browser workflow; no tenant API key is needed for organization
+settings.
 
 The API returns provider and last-four metadata only. `GET` lists active
 credentials; `DELETE /v1/provider-credentials/{id}` revokes one. BYOK requests
@@ -210,8 +206,9 @@ npm run dev
 
 Open the Vite URL printed by npm (normally `http://localhost:5173`). It proxies
 the API routes to `localhost:8000`, so no API CORS configuration is needed.
-See [frontend/README.md](frontend/README.md) for supported workflows. Admin and tenant credentials stay in browser memory and must be
-entered again after a reload.
+See [frontend/README.md](frontend/README.md) for supported workflows. The
+console uses an HTTP-only WorkOS session cookie; selected project state is kept
+in browser memory and is reloaded from the session after sign-in.
 
 ## Verify
 

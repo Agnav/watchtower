@@ -48,15 +48,14 @@ console has no tenant-key or global-admin-token connection flow.
   signed and retried; polling remains available if delivery is exhausted.
 - See API liveness and dependency readiness independently.
 
-The Fake provider does not invoke tools by itself. API keys and tool bearer
-secrets are kept in memory and are cleared on disconnect or page reload; project
-keys must be entered again after a reload. Cancellation is observed at a step
-boundary and does not stop an external call already in progress.
+The Fake provider does not invoke tools by itself. The WorkOS session is held in
+an HTTP-only cookie; project selection and one-time secret displays stay in
+memory. Cancellation is observed at a step boundary and does not stop an
+external call already in progress.
 Usage is reported in integer micro-dollars by the API and displayed as dollars
-with six decimal places. Pricing and credit top-ups are administrator-managed
-through the API; tenant users can view, but not change, them in the console.
-Provider keys are tenant-managed in the console; model routing and deployment
-provider configuration remain administrator-managed.
+with six decimal places. Organization admins manage BYOK provider keys and
+project member access in the console. Pricing and deployment-provider settings
+remain operator-managed.
 Webhook signing secrets are tenant-managed and held only in page memory when
 first revealed. A callback URL requires an active webhook secret.
 
