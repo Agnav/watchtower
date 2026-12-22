@@ -1,13 +1,67 @@
 import asyncio
+import hashlib
 import os
-from uuid import UUID
+import secrets
+from uuid import UUID, uuid4
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from testcontainers.postgres import PostgresContainer
 from testcontainers.redis import RedisContainer
 
-ADMIN_TOKEN = "test-admin-token"
+from watchtower.api.auth import KEY_PREFIX_LENGTH
+from watchtower.db.models import ApiKey, Project, Tenant
+
+
+async def create_test_workspace(
+    client: AsyncClient,
+    name: str,
+    *,
+    workos_user_id: str = "test-user",
+) -> dict[str, str]:
+    """Create an organization, default project, and project API key directly in test setup."""
+    transport = client._transport
+    app = getattr(transport, "app", None)
+    if app is None:
+        raise RuntimeError("create_test_workspace requires an ASGI test transport")
+
+    token = f"ag_live_{secrets.token_urlsafe(32)}"
+    prefix = token[:KEY_PREFIX_LENGTH]
+    tenant_id = uuid4()
+    project_id = uuid4()
+    async with app.state.session_factory() as session:
+        tenant = Tenant(
+            id=tenant_id,
+            name=name,
+            workos_org_id=f"org_{uuid4().hex}",
+            created_by_user_id=workos_user_id,
+        )
+        project = Project(id=project_id, tenant_id=tenant_id, name="Default")
+        session.add(tenant)
+        await session.flush()
+        session.add(project)
+        await session.flush()
+        session.add(
+            ApiKey(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                name="test key",
+                created_by_user_id=workos_user_id,
+                key_prefix=prefix,
+                key_hash=hashlib.sha256(token.encode()).hexdigest(),
+            )
+        )
+        await session.commit()
+    return {
+        "Authorization": f"Bearer {token}",
+        "X-Tenant-ID": str(tenant_id),
+        "X-Test-Project-ID": str(project_id),
+    }
+
+
+def project_path(auth: dict[str, str], resource: str) -> str:
+    return f"/v1/projects/{auth['X-Test-Project-ID']}{resource}"
 
 
 @pytest.fixture(scope="session")
