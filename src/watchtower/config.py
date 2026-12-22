@@ -1,4 +1,4 @@
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -39,6 +39,20 @@ class Settings(BaseSettings):
     fake_tool_calls_enabled: bool = False
     worker_lease_s: float = Field(default=60, gt=0, le=3600)
     sweeper_interval_s: float = Field(default=15, gt=0, le=3600)
+
+    @model_validator(mode="after")
+    def validate_workos_configuration(self) -> "Settings":
+        credentials = (
+            self.workos_api_key,
+            self.workos_client_id,
+            self.workos_cookie_password,
+            self.workos_issuer,
+        )
+        if any(credentials) and not all(credentials):
+            raise ValueError(
+                "WorkOS API key, client ID, cookie password, and issuer must be configured together"
+            )
+        return self
 
 
 settings = Settings()

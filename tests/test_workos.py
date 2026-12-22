@@ -7,6 +7,7 @@ import jwt
 import pytest
 from conftest import create_test_workspace
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from watchtower.api.auth import _verify_human_token
@@ -20,6 +21,23 @@ from watchtower.db.models import (
     Tenant,
 )
 from watchtower.main import create_app
+
+
+def test_workos_settings_require_a_complete_authentication_configuration():
+    with pytest.raises(ValidationError, match="must be configured together"):
+        Settings(
+            workos_api_key="workos-api-key",
+            workos_client_id="client-id",
+            workos_cookie_password="cookie-password",
+        )
+
+    settings = Settings(
+        workos_api_key="workos-api-key",
+        workos_client_id="client-id",
+        workos_cookie_password="cookie-password",
+        workos_issuer="https://issuer.example.test",
+    )
+    assert settings.workos_issuer == "https://issuer.example.test"
 
 
 async def test_workos_jwt_verification_checks_issuer_client_and_expiration(monkeypatch):
