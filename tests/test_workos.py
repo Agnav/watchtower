@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -6,6 +7,8 @@ from conftest import create_test_workspace
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+from watchtower.api.auth import _verify_human_token
+from watchtower.api.errors import ApiError
 from watchtower.config import Settings
 from watchtower.db.models import (
     InvitationAccess,
@@ -15,6 +18,72 @@ from watchtower.db.models import (
     Tenant,
 )
 from watchtower.main import create_app
+
+
+async def test_workos_jwt_verification_checks_issuer_client_and_expiration(monkeypatch):
+    signing_key = SimpleNamespace(key="public-key")
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                settings=Settings(
+                    workos_issuer="https://issuer.example.test",
+                    workos_client_id="client-123",
+                ),
+                jwks_client=SimpleNamespace(get_signing_key_from_jwt=lambda _token: signing_key),
+            )
+        )
+    )
+    claims = {
+        "sub": "user-123",
+        "iss": "https://issuer.example.test",
+        "exp": int(datetime.now(UTC).timestamp()) + 60,
+        "client_id": "client-123",
+    }
+    calls: list[tuple[str, object, dict[str, object]]] = []
+
+    def decode(token, key, **kwargs):
+        calls.append((token, key, kwargs))
+        return claims
+
+    monkeypatch.setattr("watchtower.api.auth.jwt.decode", decode)
+    result = await _verify_human_token(request, "signed-workos-token")
+
+    assert result == claims
+    assert calls[0][0:2] == ("signed-workos-token", "public-key")
+    assert calls[0][2]["algorithms"] == ["RS256"]
+    assert calls[0][2]["issuer"] == "https://issuer.example.test"
+    assert calls[0][2]["options"]["require"] == ["sub", "exp", "iss"]
+
+
+async def test_workos_jwt_rejects_a_token_for_another_client(monkeypatch):
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                settings=Settings(
+                    workos_issuer="https://issuer.example.test",
+                    workos_client_id="client-123",
+                ),
+                jwks_client=SimpleNamespace(
+                    get_signing_key_from_jwt=lambda _token: SimpleNamespace(key="public-key")
+                ),
+            )
+        )
+    )
+    monkeypatch.setattr(
+        "watchtower.api.auth.jwt.decode",
+        lambda *_args, **_kwargs: {
+            "sub": "user-123",
+            "iss": "https://issuer.example.test",
+            "exp": int(datetime.now(UTC).timestamp()) + 60,
+            "client_id": "different-client",
+        },
+    )
+
+    with pytest.raises(ApiError) as error:
+        await _verify_human_token(request, "signed-workos-token")
+
+    assert error.value.status_code == 401
+    assert error.value.code == "unauthorized"
 
 
 class FakeWorkOS:
