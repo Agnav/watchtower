@@ -1,8 +1,10 @@
 import asyncio
+import base64
 import hashlib
 import os
 import secrets
 from types import SimpleNamespace
+from typing import Annotated
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,9 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from testcontainers.postgres import PostgresContainer
 from testcontainers.redis import RedisContainer
 
-from watchtower.api.auth import KEY_PREFIX_LENGTH
-from watchtower.api.auth import Principal, require_principal
-from watchtower.db.models import ApiKey, Project, Tenant
+from watchtower.api.auth import KEY_PREFIX_LENGTH, Principal, require_principal
+from watchtower.core.secrets import encrypt_secret
+from watchtower.db.models import ApiKey, Project, ProviderCredential, Tenant
 from watchtower.db.session import get_session
 
 
@@ -35,6 +37,8 @@ async def create_test_workspace(
     prefix = token[:KEY_PREFIX_LENGTH]
     tenant_id = uuid4()
     project_id = uuid4()
+    if app.state.settings.master_key is None:
+        app.state.settings.master_key = base64.b64encode(b"t" * 32).decode()
     async with app.state.session_factory() as session:
         tenant = Tenant(
             id=tenant_id,
@@ -55,6 +59,16 @@ async def create_test_workspace(
                 created_by_user_id=workos_user_id,
                 key_prefix=prefix,
                 key_hash=hashlib.sha256(token.encode()).hexdigest(),
+            )
+        )
+        session.add(
+            ProviderCredential(
+                tenant_id=tenant_id,
+                provider="fake",
+                encrypted_secret=encrypt_secret(
+                    "test-fake-provider-key", app.state.settings.master_key
+                ),
+                key_last4="-key",
             )
         )
         await session.commit()
@@ -92,7 +106,7 @@ def install_test_human_auth(app: object) -> None:
 
     async def test_principal(
         request: Request,
-        session: AsyncSession = Depends(get_session),
+        session: Annotated[AsyncSession, Depends(get_session)],
     ) -> Principal:
         tenant_header = request.headers.get("X-Tenant-ID")
         project_header = request.path_params.get("project_id")

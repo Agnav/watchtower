@@ -1,10 +1,10 @@
-import base64
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import httpx
 import pytest
+from conftest import create_test_workspace, install_test_human_auth, project_path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
@@ -17,28 +17,15 @@ from watchtower.providers.base import CompletionResponse
 from watchtower.providers.fake import FakeProvider, SimulatedWorkerCrash, tool_call
 from watchtower.tools.executor import ToolExecutionResult, execute_tool
 
-ADMIN_TOKEN = "test-admin-token"
-MASTER_KEY = base64.b64encode(b"m" * 32).decode()
-
 
 async def create_tenant(client: AsyncClient) -> dict[str, str]:
-    created = await client.post(
-        "/v1/admin/tenants",
-        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
-        json={"name": "agent-loop-tenant"},
-    )
-    await client.post(
-        f"/v1/admin/tenants/{created.json()['tenant_id']}/top-ups",
-        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
-        json={"amount_micros": 1_000_000, "reason": "test run credits"},
-    )
-    return {"Authorization": f"Bearer {created.json()['api_key']}"}
+    return await create_test_workspace(client, "agent-loop-tenant")
 
 
 async def setup_run(client: AsyncClient, tools: list[str]) -> tuple[UUID, dict[str, str]]:
     auth = await create_tenant(client)
     tool = await client.post(
-        "/v1/tools",
+        project_path(auth, "/tools"),
         headers=auth,
         json={
             "name": "create_ticket",
@@ -57,11 +44,11 @@ async def setup_run(client: AsyncClient, tools: list[str]) -> tuple[UUID, dict[s
     )
     assert tool.status_code == 201
     run = await client.post(
-        "/v1/runs",
+        project_path(auth, "/runs"),
         headers=auth,
         json={"input": "Please create a support ticket", "tools": tools},
     )
-    assert run.status_code == 202
+    assert run.status_code == 202, run.text
     return UUID(run.json()["run_id"]), auth
 
 
@@ -93,7 +80,8 @@ def install_ticket_transport(
 @pytest.mark.usefixtures("configured_env")
 async def test_plain_run_finishes_after_one_model_step(service_urls, migrate_database):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     provider = FakeProvider(responses=[CompletionResponse(text="Plain answer")])
 
     async with app.router.lifespan_context(app):
@@ -111,7 +99,7 @@ async def test_plain_run_finishes_after_one_model_step(service_urls, migrate_dat
         async with app.state.session_factory() as session:
             run = await session.get(Run, run_id)
             steps = (await session.scalars(select(Step).where(Step.run_id == run_id))).all()
-        assert finished is True
+        assert finished is True, (run.status if run else None, run.error if run else None)
         assert provider.calls == 1
         assert run is not None
         assert run.status == "succeeded"
@@ -127,7 +115,8 @@ async def test_model_tool_loop_processes_calls_in_order(
     monkeypatch,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     provider = FakeProvider(
         responses=[
             CompletionResponse(
@@ -201,7 +190,8 @@ async def test_transient_tool_error_retries_with_the_same_idempotency_key(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     provider = FakeProvider(
         responses=[
             CompletionResponse(
@@ -284,7 +274,8 @@ async def test_unpermitted_model_tool_call_is_returned_as_an_error_without_dispa
     monkeypatch,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     provider = FakeProvider(
         responses=[
             CompletionResponse(
@@ -340,7 +331,8 @@ async def test_worker_crash_after_ticket_response_retries_same_idempotency_key(
     monkeypatch,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     provider = FakeProvider(
         responses=[
             CompletionResponse(
@@ -444,5 +436,7 @@ async def test_worker_crash_after_ticket_response_retries_same_idempotency_key(
             transport=ASGITransport(app=app),
             base_url="http://test",
         ) as poll_client:
-            status_response = await poll_client.get(f"/v1/runs/{run_id}", headers=auth)
+            status_response = await poll_client.get(
+                project_path(auth, f"/runs/{run_id}"), headers=auth
+            )
         assert status_response.json()["status"] == "succeeded"
