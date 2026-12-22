@@ -17,7 +17,7 @@ from testcontainers.redis import RedisContainer
 
 from watchtower.api.auth import KEY_PREFIX_LENGTH, Principal, require_principal
 from watchtower.core.secrets import encrypt_secret
-from watchtower.db.models import ApiKey, Project, ProviderCredential, Tenant
+from watchtower.db.models import ApiKey, ModelPrice, Project, ProviderCredential, Tenant
 from watchtower.db.session import get_session
 
 
@@ -137,6 +137,38 @@ def install_test_human_auth(app: object) -> None:
         )
 
     app.dependency_overrides[require_principal] = test_principal
+
+
+async def upsert_test_model_price(
+    app: object,
+    *,
+    model: str,
+    tier: str = "default",
+    input_micros_per_1k: int = 100,
+    output_micros_per_1k: int = 200,
+) -> None:
+    async with app.state.session_factory() as session:
+        price = await session.scalar(
+            select(ModelPrice).where(ModelPrice.provider == "fake", ModelPrice.model == model)
+        )
+        if price is None:
+            session.add(
+                ModelPrice(
+                    id=uuid4(),
+                    provider="fake",
+                    model=model,
+                    tier=tier,
+                    priority=0,
+                    input_micros_per_1k=input_micros_per_1k,
+                    output_micros_per_1k=output_micros_per_1k,
+                )
+            )
+        else:
+            price.tier = tier
+            price.input_micros_per_1k = input_micros_per_1k
+            price.output_micros_per_1k = output_micros_per_1k
+            price.enabled = True
+        await session.commit()
 
 
 @pytest.fixture(scope="session")
