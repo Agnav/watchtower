@@ -243,7 +243,16 @@ export function AccessPage() {
                   <option value="member">Member</option>
                   <option value="admin">Admin</option>
                 </select>
-                <Button disabled={invite.isPending}>Invite</Button>
+                  <Button
+                    disabled={
+                      invite.isPending ||
+                      (inviteRole === 'member' &&
+                        inviteScope === 'selected_projects' &&
+                        inviteProjectIds.length === 0)
+                    }
+                  >
+                    Invite
+                  </Button>
                 </div>
                 {inviteRole === 'member' && (
                   <div className="space-y-2">
