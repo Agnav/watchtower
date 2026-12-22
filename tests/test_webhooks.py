@@ -23,8 +23,7 @@ from watchtower.main import create_app
 from watchtower.observability.tracing import configure_tracing
 from watchtower.providers.fake import FakeProvider
 from watchtower.webhooks import deliver_webhook_once
-
-ADMIN_TOKEN = "test-admin-token"
+from conftest import create_test_workspace, install_test_human_auth, project_path
 MASTER_KEY = base64.b64encode(b"w" * 32).decode()
 
 
@@ -36,10 +35,10 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
     await migrate_database(service_urls)
     settings = Settings(
         **service_urls,
-        admin_token=ADMIN_TOKEN,
         master_key=MASTER_KEY,
     )
     app = create_app(settings)
+    install_test_human_auth(app)
     configure_tracing(None)
     tracer_provider = trace.get_tracer_provider()
     assert isinstance(tracer_provider, TracerProvider)
@@ -59,26 +58,15 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-            tenant_response = await client.post(
-                "/v1/admin/tenants",
-                headers=admin,
-                json={"name": "webhook-tenant"},
-            )
-            auth = {"Authorization": f"Bearer {tenant_response.json()['api_key']}"}
-            first_secret = await client.post("/v1/webhook-secret", headers=auth)
+            auth = await create_test_workspace(client, "webhook-tenant")
+            first_secret = await client.post(project_path(auth, "/webhook-secret"), headers=auth)
             rejected_url = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth,
                 json={"input": "hello", "webhook_url": "http://receiver.example/hook"},
             )
-            await client.post(
-                f"/v1/admin/tenants/{tenant_response.json()['tenant_id']}/top-ups",
-                headers=admin,
-                json={"amount_micros": 100_000, "reason": "webhook test"},
-            )
             submission = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers={
                     **auth,
                     "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
@@ -111,7 +99,7 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
             transport=ASGITransport(app=app),
             base_url="http://test",
         ) as client:
-            rotated = await client.post("/v1/webhook-secret", headers=auth)
+            rotated = await client.post(project_path(auth, "/webhook-secret"), headers=auth)
         first = await deliver_webhook_once(
             delivery.id,
             app.state.session_factory,
@@ -167,7 +155,7 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
             base_url="http://test",
         ) as client:
             exhaust_submission = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth,
                 json={
                     "input": "exhaust retries",
@@ -208,8 +196,7 @@ async def test_run_terminal_transition_creates_signed_webhook_and_retries(
             base_url="http://test",
         ) as client:
             admin_deliveries = await client.get(
-                "/v1/admin/webhook-deliveries",
-                headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+                project_path(auth, "/webhook-deliveries"), headers=auth
             )
 
     assert completed is True
@@ -275,10 +262,10 @@ async def test_webhook_delivery_blocks_nonpublic_peer(
     await migrate_database(service_urls)
     settings = Settings(
         **service_urls,
-        admin_token=ADMIN_TOKEN,
         master_key=MASTER_KEY,
     )
     app = create_app(settings)
+    install_test_human_auth(app)
     request_bytes: list[bytes] = []
     connection_closed = asyncio.Event()
 
@@ -299,21 +286,10 @@ async def test_webhook_delivery_blocks_nonpublic_peer(
                 transport=ASGITransport(app=app),
                 base_url="http://test",
             ) as client:
-                admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-                tenant = await client.post(
-                    "/v1/admin/tenants",
-                    headers=admin,
-                    json={"name": "blocked-webhook-peer"},
-                )
-                auth = {"Authorization": f"Bearer {tenant.json()['api_key']}"}
-                await client.post("/v1/webhook-secret", headers=auth)
-                await client.post(
-                    f"/v1/admin/tenants/{tenant.json()['tenant_id']}/top-ups",
-                    headers=admin,
-                    json={"amount_micros": 100_000, "reason": "peer guard test"},
-                )
+                auth = await create_test_workspace(client, "blocked-webhook-peer")
+                await client.post(project_path(auth, "/webhook-secret"), headers=auth)
                 submission = await client.post(
-                    "/v1/runs",
+                    project_path(auth, "/runs"),
                     headers=auth,
                     json={
                         "input": "hello",
