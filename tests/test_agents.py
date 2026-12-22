@@ -2,13 +2,14 @@ import base64
 from uuid import UUID
 
 import pytest
+from conftest import create_test_workspace, install_test_human_auth, project_path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from watchtower.config import Settings
 from watchtower.db.models import AgentVersion, Run
 from watchtower.main import create_app
-from conftest import create_test_workspace, install_test_human_auth, project_path
+
 MASTER_KEY = base64.b64encode(b"m" * 32).decode()
 
 

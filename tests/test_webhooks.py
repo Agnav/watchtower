@@ -7,6 +7,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from conftest import create_test_workspace, install_test_human_auth, project_path
 from httpx import ASGITransport, AsyncClient
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -23,7 +24,7 @@ from watchtower.main import create_app
 from watchtower.observability.tracing import configure_tracing
 from watchtower.providers.fake import FakeProvider
 from watchtower.webhooks import deliver_webhook_once
-from conftest import create_test_workspace, install_test_human_auth, project_path
+
 MASTER_KEY = base64.b64encode(b"w" * 32).decode()
 
 

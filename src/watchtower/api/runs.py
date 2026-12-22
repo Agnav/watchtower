@@ -326,8 +326,9 @@ async def submit_run(
         except ToolDestinationError as error:
             raise ApiError(422, "invalid_webhook_url", str(error)) from error
         secret_exists = await session.scalar(
-            select(Tenant.id).where(
+            select(Project.id).where(
                 Project.id == tenant.project_id,
+                Project.tenant_id == tenant.tenant_id,
                 Project.webhook_secret_encrypted.is_not(None),
             )
         )

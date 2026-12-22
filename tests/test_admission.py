@@ -2,6 +2,7 @@ import asyncio
 from uuid import UUID
 
 import pytest
+from conftest import create_test_workspace, install_test_human_auth, project_path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
 
@@ -9,7 +10,6 @@ from watchtower.api.middleware import RequestSizeLimitMiddleware
 from watchtower.config import Settings
 from watchtower.db.models import Project, Run
 from watchtower.main import create_app
-from conftest import create_test_workspace, install_test_human_auth, project_path
 
 
 async def create_tenant(client: AsyncClient, name: str) -> dict[str, str]:

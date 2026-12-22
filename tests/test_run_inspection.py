@@ -2,13 +2,13 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import create_test_workspace, project_path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
 
 from watchtower.config import Settings
 from watchtower.db.models import Run, Step
 from watchtower.main import create_app
-from conftest import create_test_workspace, project_path
 
 
 @pytest.mark.usefixtures("configured_env")

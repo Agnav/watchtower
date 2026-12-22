@@ -1,6 +1,7 @@
 import base64
 from uuid import UUID
 
+from conftest import create_test_workspace, install_test_human_auth, project_path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
@@ -10,7 +11,6 @@ from watchtower.db.models import Outbox, Run, WebhookDelivery
 from watchtower.engine.advance import advance
 from watchtower.main import create_app
 from watchtower.providers.fake import FakeProvider
-from conftest import create_test_workspace, install_test_human_auth, project_path
 
 
 async def test_exhausted_transient_failure_is_visible_and_replay_is_idempotent(

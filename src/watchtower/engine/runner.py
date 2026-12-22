@@ -14,6 +14,7 @@ from watchtower.db.models import (
     ModelAttempt,
     ModelPrice,
     Outbox,
+    Project,
     ProviderCredential,
     Run,
     Step,
@@ -364,9 +365,18 @@ async def _check_dispatch_guards(
         )
         if run is None:
             return False
+        project_is_active = await session.scalar(
+            select(Project.id).where(
+                Project.id == run.project_id,
+                Project.deleted_at.is_(None),
+            )
+        )
         limits = run.config_snapshot.get("limits", {})
         max_steps = limits.get("max_steps") if isinstance(limits, dict) else None
-        if run.cancel_requested:
+        if project_is_active is None:
+            run.status = "cancelled"
+            run.cancel_requested = True
+        elif run.cancel_requested:
             run.status = "cancelled"
         elif run.deadline_at <= now:
             run.status = "failed"
@@ -630,6 +640,7 @@ async def advance_one_step(
             return False
         step_index = run.step_count
         tenant_id = run.tenant_id
+        project_id = run.project_id
         input_value = run.input
         snapshot = dict(run.config_snapshot)
         traceparent = run.traceparent
@@ -710,7 +721,7 @@ async def advance_one_step(
                 (
                     await session.scalars(
                         select(Tool).where(
-                            Tool.tenant_id == tenant_id,
+                            Tool.project_id == project_id,
                             Tool.id.in_(credential_ids),
                         )
                     )
@@ -741,7 +752,7 @@ async def advance_one_step(
                 (
                     await session.scalars(
                         select(Tool).where(
-                            Tool.tenant_id == tenant_id,
+                            Tool.project_id == project_id,
                             Tool.name.in_(allowed_names),
                         )
                     )

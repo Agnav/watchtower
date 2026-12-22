@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from watchtower.config import Settings
 from watchtower.core.secrets import decrypt_secret
-from watchtower.db.models import ModelAttempt, Outbox, Run, Tenant, WebhookDelivery
+from watchtower.db.models import ModelAttempt, Outbox, Project, Run, WebhookDelivery
 from watchtower.observability.logging import log_event
 from watchtower.observability.metrics import increment
 from watchtower.tools.executor import make_guarded_transport
@@ -40,8 +40,10 @@ async def record_terminal_delivery(
     webhook_url = run.config_snapshot.get("webhook_url")
     if not isinstance(webhook_url, str):
         return None
-    tenant = await session.scalar(select(Tenant).where(Tenant.id == run.tenant_id))
-    if tenant is None or tenant.webhook_secret_encrypted is None:
+    project = await session.scalar(
+        select(Project).where(Project.id == run.project_id, Project.deleted_at.is_(None))
+    )
+    if project is None or project.webhook_secret_encrypted is None:
         return None
     previous_generation = await session.scalar(
         select(func.max(WebhookDelivery.generation)).where(WebhookDelivery.run_id == run.id)
@@ -81,7 +83,7 @@ async def record_terminal_delivery(
         generation=generation,
         url=webhook_url,
         body=json.dumps(event, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(),
-        encrypted_secret=tenant.webhook_secret_encrypted,
+        encrypted_secret=project.webhook_secret_encrypted,
         status="pending",
         attempts=0,
         next_attempt_at=now,
@@ -149,10 +151,21 @@ async def deliver_webhook_once(
             await session.commit()
             return "failed"
         run = await session.get(Run, delivery.run_id)
+        if run is None:
+            delivery.status = "failed"
+            delivery.last_error = "Run no longer exists"
+            await session.commit()
+            return "failed"
+        project = await session.scalar(select(Project).where(Project.id == run.project_id))
+        if project is None or project.deleted_at is not None:
+            delivery.status = "failed"
+            delivery.last_error = "Project archived"
+            await session.commit()
+            return "failed"
         run_id_for_log = str(delivery.run_id)
-        tenant_id_for_log = str(run.tenant_id) if run is not None else None
+        tenant_id_for_log = str(run.tenant_id)
         trace_id_for_log = (
-            run.traceparent.split("-")[1] if run is not None and run.traceparent else None
+            run.traceparent.split("-")[1] if run.traceparent else None
         )
         try:
             validate_tool_url(delivery.url, local_demo=settings.local_demo)

@@ -7,12 +7,12 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from watchtower.api.auth import AuthenticatedTenant, require_tenant
+from watchtower.api.auth import Principal, require_active_project, require_project
 from watchtower.api.errors import ApiError
 from watchtower.db.models import Agent, AgentVersion, Tool
 from watchtower.db.session import get_session
 
-router = APIRouter(prefix="/v1/agents", tags=["agents"])
+router = APIRouter(prefix="/v1/projects/{project_id}/agents", tags=["agents"])
 
 
 class AgentVersionCreate(BaseModel):
@@ -22,7 +22,7 @@ class AgentVersionCreate(BaseModel):
     model_policy: dict[str, JsonValue] = Field(default_factory=dict)
     tools: list[str] = Field(default_factory=list, max_length=64)
     limits: dict[str, int] = Field(default_factory=dict)
-    key_source: Literal["platform", "tenant"] = "platform"
+    key_source: Literal["tenant"] = "tenant"
 
     @model_validator(mode="after")
     def validate_config(self) -> "AgentVersionCreate":
@@ -55,9 +55,10 @@ class AgentSummary(BaseModel):
     status_code=status.HTTP_201_CREATED,
 )
 async def publish_version(
+    project_id: UUID,
     name: str,
     body: AgentVersionCreate,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_active_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentVersionResponse:
     if (
@@ -71,7 +72,7 @@ async def publish_version(
     tools = (
         (
             await session.scalars(
-                select(Tool).where(Tool.tenant_id == tenant.id, Tool.name.in_(body.tools))
+                select(Tool).where(Tool.project_id == project_id, Tool.name.in_(body.tools))
             )
         ).all()
         if body.tools
@@ -89,11 +90,17 @@ async def publish_version(
     agent_id = uuid4()
     await session.execute(
         postgres_insert(Agent)
-        .values(id=agent_id, tenant_id=tenant.id, name=name, latest_version=0)
-        .on_conflict_do_nothing(index_elements=[Agent.tenant_id, Agent.name])
+        .values(
+            id=agent_id,
+            tenant_id=tenant.tenant_id,
+            project_id=project_id,
+            name=name,
+            latest_version=0,
+        )
+        .on_conflict_do_nothing(index_elements=[Agent.project_id, Agent.name])
     )
     agent = await session.scalar(
-        select(Agent).where(Agent.tenant_id == tenant.id, Agent.name == name).with_for_update()
+        select(Agent).where(Agent.project_id == project_id, Agent.name == name).with_for_update()
     )
     if agent is None:
         await session.rollback()
@@ -136,12 +143,13 @@ async def publish_version(
 
 @router.get("", response_model=list[AgentSummary])
 async def list_agents(
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    project_id: UUID,
+    tenant: Annotated[Principal, Depends(require_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[AgentSummary]:
     agents = (
         await session.scalars(
-            select(Agent).where(Agent.tenant_id == tenant.id).order_by(Agent.name)
+            select(Agent).where(Agent.project_id == project_id).order_by(Agent.name)
         )
     ).all()
     return [AgentSummary(name=agent.name, latest_version=agent.latest_version) for agent in agents]
@@ -149,15 +157,16 @@ async def list_agents(
 
 @router.get("/{name}/versions/{version}", response_model=AgentVersionResponse)
 async def get_version(
+    project_id: UUID,
     name: str,
     version: int,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentVersionResponse:
     result = await session.execute(
         select(Agent.name, AgentVersion.version, AgentVersion.config)
         .join(AgentVersion, AgentVersion.agent_id == Agent.id)
-        .where(Agent.tenant_id == tenant.id, Agent.name == name, AgentVersion.version == version)
+        .where(Agent.project_id == project_id, Agent.name == name, AgentVersion.version == version)
     )
     row = result.one_or_none()
     if row is None:
@@ -168,11 +177,14 @@ async def get_version(
 async def resolve_agent_version(
     session: AsyncSession,
     tenant_id: UUID,
+    project_id: UUID,
     name: str,
     version_number: int | None,
 ) -> tuple[AgentVersion, Agent]:
     agent = await session.scalar(
-        select(Agent).where(Agent.tenant_id == tenant_id, Agent.name == name)
+        select(Agent).where(
+            Agent.tenant_id == tenant_id, Agent.project_id == project_id, Agent.name == name
+        )
     )
     if agent is None:
         raise ApiError(404, "not_found", "Agent not found")

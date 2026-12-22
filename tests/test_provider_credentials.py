@@ -1,12 +1,13 @@
 import base64
 
+from conftest import create_test_workspace, install_test_human_auth
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from watchtower.config import Settings
 from watchtower.db.models import ProviderCredential
 from watchtower.main import create_app
-from conftest import create_test_workspace, install_test_human_auth
+
 MASTER_KEY = base64.b64encode(b"p" * 32).decode()
 
 
@@ -42,9 +43,9 @@ async def test_provider_credentials_are_encrypted_and_only_last_four_are_returne
     assert stored.status_code == 200
     assert stored.json()["key_last4"] == "-key"
     assert "api_key" not in stored.json()
-    assert listed.json()[0]["provider"] == "gemini"
+    assert {item["provider"] for item in listed.json()} == {"fake", "gemini"}
     assert revoked.status_code == 204
-    assert after_revoke.json() == []
+    assert {item["provider"] for item in after_revoke.json()} == {"fake"}
     assert credential is not None
     assert credential.encrypted_secret != b"private-test-provider-key"
     assert b"private-test-provider-key" not in credential.encrypted_secret

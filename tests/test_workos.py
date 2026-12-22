@@ -46,8 +46,10 @@ async def test_workos_jwt_verification_checks_issuer_client_and_expiration(monke
         app=SimpleNamespace(
             state=SimpleNamespace(
                 settings=Settings(
+                    workos_api_key="workos-api-key",
                     workos_issuer="https://issuer.example.test",
                     workos_client_id="client-123",
+                    workos_cookie_password="cookie-password",
                 ),
                 jwks_client=SimpleNamespace(get_signing_key_from_jwt=lambda _token: signing_key),
             )
@@ -80,8 +82,10 @@ async def test_workos_jwt_rejects_a_token_for_another_client(monkeypatch):
         app=SimpleNamespace(
             state=SimpleNamespace(
                 settings=Settings(
+                    workos_api_key="workos-api-key",
                     workos_issuer="https://issuer.example.test",
                     workos_client_id="client-123",
+                    workos_cookie_password="cookie-password",
                 ),
                 jwks_client=SimpleNamespace(
                     get_signing_key_from_jwt=lambda _token: SimpleNamespace(key="public-key")

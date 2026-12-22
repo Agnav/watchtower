@@ -5,7 +5,7 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from watchtower.db.models import LedgerEntry, ModelAttempt, ModelPrice, Run, Step, Tenant
+from watchtower.db.models import LedgerEntry, ModelAttempt, ModelPrice, Project, Run, Step, Tenant
 
 MICROS_PER_THOUSAND = 1_000
 BASIS_POINTS = 10_000
@@ -47,7 +47,7 @@ def calculate_cost(
     provider_cost = ceil_div(input_tokens * price.input_micros_per_1k, MICROS_PER_THOUSAND)
     provider_cost += ceil_div(output_tokens * price.output_micros_per_1k, MICROS_PER_THOUSAND)
     markup = ceil_div(provider_cost * markup_bps, BASIS_POINTS) if key_source == "platform" else 0
-    fee = platform_fee_micros
+    fee = 0 if key_source == "tenant" else platform_fee_micros
     billed = fee if key_source == "tenant" else provider_cost + markup + fee
     return Cost(provider_cost, markup, fee, billed)
 
@@ -82,6 +82,11 @@ async def reserve_attempt(
     )
     if tenant is None:
         return None, "tenant_not_found"
+    project = await session.scalar(
+        select(Project).where(Project.id == run.project_id, Project.deleted_at.is_(None))
+    )
+    if project is None:
+        return None, "project_unavailable"
     price = await session.scalar(
         select(ModelPrice).where(
             ModelPrice.provider == provider,
@@ -111,9 +116,9 @@ async def reserve_attempt(
     month_start = started_at.astimezone(UTC).replace(
         day=1, hour=0, minute=0, second=0, microsecond=0
     )
-    month_total = await session.scalar(
+    project_month_total = await session.scalar(
         select(func.coalesce(func.sum(ModelAttempt.budget_exposure_micros), 0)).where(
-            ModelAttempt.tenant_id == tenant.id,
+            ModelAttempt.project_id == project.id,
             ModelAttempt.started_at >= month_start,
         )
     )
@@ -127,8 +132,8 @@ async def reserve_attempt(
     if isinstance(max_run_cost, int) and int(run_total or 0) + estimate > max_run_cost:
         return None, "budget_exceeded"
     if (
-        tenant.monthly_budget_micros is not None
-        and int(month_total or 0) + estimate > tenant.monthly_budget_micros
+        project.monthly_budget_micros is not None
+        and int(project_month_total or 0) + estimate > project.monthly_budget_micros
     ):
         return None, "budget_exceeded"
     balance = int(tenant.balance_micros)
@@ -141,6 +146,7 @@ async def reserve_attempt(
         step_id=step.id,
         run_id=run.id,
         tenant_id=tenant.id,
+        project_id=run.project_id,
         attempt=step.attempt,
         provider=provider,
         model=model,
@@ -158,6 +164,7 @@ async def reserve_attempt(
     session.add(
         LedgerEntry(
             tenant_id=tenant.id,
+            project_id=run.project_id,
             run_id=run.id,
             step_id=step.id,
             attempt_id=attempt.id,
@@ -230,6 +237,7 @@ async def settle_attempt(
         session.add(
             LedgerEntry(
                 tenant_id=tenant.id,
+                project_id=attempt.project_id,
                 run_id=attempt.run_id,
                 step_id=attempt.step_id,
                 attempt_id=attempt.id,
@@ -257,6 +265,7 @@ async def settle_attempt(
         session.add(
             LedgerEntry(
                 tenant_id=tenant.id,
+                project_id=attempt.project_id,
                 run_id=attempt.run_id,
                 step_id=attempt.step_id,
                 attempt_id=attempt.id,

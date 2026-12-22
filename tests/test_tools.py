@@ -3,6 +3,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from conftest import create_test_workspace, install_test_human_auth, project_path
 from httpcore import AsyncNetworkStream, ConnectError
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -14,7 +15,7 @@ from watchtower.db.models import Tool
 from watchtower.main import create_app
 from watchtower.tools.executor import _bounded_response_body, execute_tool
 from watchtower.tools.security import GuardedNetworkBackend, peer_is_allowed, validate_tool_url
-from conftest import create_test_workspace, install_test_human_auth, project_path
+
 MASTER_KEY = base64.b64encode(b"m" * 32).decode()
 
 
@@ -66,9 +67,7 @@ async def test_tool_registry_encrypts_bearer_token_and_is_tenant_scoped(
                 project_path(other_auth, "/tools/create_ticket"), headers=other_auth
             )
             assert hidden.status_code == 404
-            deleted = await client.delete(
-                project_path(auth, "/tools/create_ticket"), headers=auth
-            )
+            deleted = await client.delete(project_path(auth, "/tools/create_ticket"), headers=auth)
             assert deleted.status_code == 204
             assert (await client.get(project_path(auth, "/tools"), headers=auth)).json() == []
 
@@ -97,6 +96,7 @@ async def test_tool_registry_rejects_duplicate_names_and_requires_key_for_bearer
             assert duplicate.status_code == 409
 
             bearer = body | {"name": "secure", "auth": {"type": "bearer", "secret": "token"}}
+            app.state.settings.master_key = None
             unavailable = await client.post(path, headers=auth, json=bearer)
             assert unavailable.status_code == 503
             invalid_url = body | {"name": "unsafe", "url": "http://127.0.0.1:8081/private"}

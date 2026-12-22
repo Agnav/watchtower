@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from watchtower.api.auth import AuthenticatedTenant, require_tenant
+from watchtower.api.auth import Principal, require_active_project, require_project
 from watchtower.api.errors import ApiError
 from watchtower.config import Settings
 from watchtower.core.secrets import SecretConfigurationError, encrypt_secret
@@ -16,7 +16,7 @@ from watchtower.db.models import Tool
 from watchtower.db.session import get_session
 from watchtower.tools.security import ToolDestinationError, validate_tool_url
 
-router = APIRouter(prefix="/v1/tools", tags=["tools"])
+router = APIRouter(prefix="/v1/projects/{project_id}/tools", tags=["tools"])
 
 
 class ToolAuth(BaseModel):
@@ -67,9 +67,10 @@ def _response(tool: Tool) -> ToolResponse:
 
 @router.post("", response_model=ToolResponse, status_code=status.HTTP_201_CREATED)
 async def create_tool(
+    project_id: UUID,
     body: ToolCreate,
     request: Request,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_active_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ToolResponse:
     settings: Settings = request.app.state.settings
@@ -97,7 +98,8 @@ async def create_tool(
         postgres_insert(Tool)
         .values(
             id=tool_id,
-            tenant_id=tenant.id,
+            tenant_id=tenant.tenant_id,
+            project_id=project_id,
             name=body.name,
             description=body.description,
             url=body.url,
@@ -106,7 +108,7 @@ async def create_tool(
             auth_secret_encrypted=encrypted_secret,
             timeout_ms=body.timeout_ms,
         )
-        .on_conflict_do_nothing(index_elements=[Tool.tenant_id, Tool.name])
+        .on_conflict_do_nothing(index_elements=[Tool.project_id, Tool.name])
         .returning(Tool.id)
     )
     inserted_id = await session.scalar(statement)
@@ -122,22 +124,26 @@ async def create_tool(
 
 @router.get("", response_model=list[ToolResponse])
 async def list_tools(
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    project_id: UUID,
+    tenant: Annotated[Principal, Depends(require_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[ToolResponse]:
     tools = (
-        await session.scalars(select(Tool).where(Tool.tenant_id == tenant.id).order_by(Tool.name))
+        await session.scalars(select(Tool).where(Tool.project_id == project_id).order_by(Tool.name))
     ).all()
     return [_response(tool) for tool in tools]
 
 
 @router.delete("/{name}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_tool(
+    project_id: UUID,
     name: str,
-    tenant: Annotated[AuthenticatedTenant, Depends(require_tenant)],
+    tenant: Annotated[Principal, Depends(require_active_project)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Response:
-    tool = await session.scalar(select(Tool).where(Tool.tenant_id == tenant.id, Tool.name == name))
+    tool = await session.scalar(
+        select(Tool).where(Tool.project_id == project_id, Tool.name == name)
+    )
     if tool is None:
         raise ApiError(404, "not_found", "Tool not found")
     await session.delete(tool)
