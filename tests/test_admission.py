@@ -7,26 +7,13 @@ from sqlalchemy import update
 
 from watchtower.api.middleware import RequestSizeLimitMiddleware
 from watchtower.config import Settings
-from watchtower.db.models import Run, Tenant
+from watchtower.db.models import Project, Run
 from watchtower.main import create_app
-
-ADMIN_TOKEN = "test-admin-token"
+from conftest import create_test_workspace, install_test_human_auth, project_path
 
 
 async def create_tenant(client: AsyncClient, name: str) -> dict[str, str]:
-    response = await client.post(
-        "/v1/admin/tenants",
-        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
-        json={"name": name},
-    )
-    return {
-        "Authorization": f"Bearer {response.json()['api_key']}",
-        "X-Tenant-ID": response.json()["tenant_id"],
-    }
-
-
-def tenant_id(auth: dict[str, str]) -> UUID:
-    return UUID(auth["X-Tenant-ID"])
+    return await create_test_workspace(client, name)
 
 
 @pytest.mark.usefixtures("configured_env")
@@ -38,15 +25,15 @@ async def test_request_body_limit_rejects_oversized_run_before_parsing(
     app = create_app(
         Settings(
             **service_urls,
-            admin_token=ADMIN_TOKEN,
             max_request_bytes=1024,
         )
     )
+    install_test_human_auth(app)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             auth = await create_tenant(client, "request-limit")
             response = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth,
                 json={"input": "x" * 2000},
             )
@@ -63,25 +50,27 @@ async def test_per_tenant_rate_limit_returns_retry_after_but_allows_idempotent_r
     app = create_app(
         Settings(
             **service_urls,
-            admin_token=ADMIN_TOKEN,
             submission_rate_limit=1,
             submission_rate_window_s=3600,
         )
     )
+    install_test_human_auth(app)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             auth = await create_tenant(client, "rate-limit")
             first_headers = auth | {"Idempotency-Key": "rate-first"}
-            first = await client.post("/v1/runs", headers=first_headers, json={"input": "one"})
+            first = await client.post(
+                project_path(auth, "/runs"), headers=first_headers, json={"input": "one"}
+            )
             assert first.status_code == 202
 
             replay = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=first_headers,
                 json={"input": "one"},
             )
             rejected = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth | {"Idempotency-Key": "rate-second"},
                 json={"input": "two"},
             )
@@ -91,7 +80,7 @@ async def test_per_tenant_rate_limit_returns_retry_after_but_allows_idempotent_r
             assert rejected.headers["retry-after"].isdigit()
             other_auth = await create_tenant(client, "rate-limit-other")
             other_tenant_first = await client.post(
-                "/v1/runs",
+                project_path(other_auth, "/runs"),
                 headers=other_auth | {"Idempotency-Key": "other-first"},
                 json={"input": "independent bucket"},
             )
@@ -121,7 +110,7 @@ async def test_request_size_limit_counts_chunked_body_without_content_length():
 
     middleware = RequestSizeLimitMiddleware(app, max_bytes=5)
     await middleware(
-        {"type": "http", "method": "POST", "path": "/v1/runs"},
+        {"type": "http", "method": "POST", "path": "/v1/projects/test-project/runs"},
         receive,
         send,
     )
@@ -135,19 +124,22 @@ async def test_active_run_limit_is_atomic_and_replay_does_not_take_another_slot(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             auth = await create_tenant(client, "active-limit")
             async with app.state.session_factory() as session:
                 await session.execute(
-                    update(Tenant).where(Tenant.id == tenant_id(auth)).values(max_concurrent_runs=1)
+                    update(Project)
+                    .where(Project.id == UUID(auth["X-Test-Project-ID"]))
+                    .values(max_concurrent_runs=1)
                 )
                 await session.commit()
 
             async def submit(key: str, value: str):
                 return await client.post(
-                    "/v1/runs",
+                    project_path(auth, "/runs"),
                     headers=auth | {"Idempotency-Key": key},
                     json={"input": value},
                 )
@@ -180,12 +172,15 @@ async def test_redis_failure_fails_closed_but_does_not_block_existing_replay(
     migrate_database,
 ):
     await migrate_database(service_urls)
-    app = create_app(Settings(**service_urls, admin_token=ADMIN_TOKEN))
+    app = create_app(Settings(**service_urls))
+    install_test_human_auth(app)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             auth = await create_tenant(client, "redis-outage")
             headers = auth | {"Idempotency-Key": "redis-first"}
-            first = await client.post("/v1/runs", headers=headers, json={"input": "one"})
+            first = await client.post(
+                project_path(auth, "/runs"), headers=headers, json={"input": "one"}
+            )
             assert first.status_code == 202
 
             class BrokenRedis:
@@ -196,9 +191,11 @@ async def test_redis_failure_fails_closed_but_does_not_block_existing_replay(
                     return None
 
             app.state.redis = BrokenRedis()
-            replay = await client.post("/v1/runs", headers=headers, json={"input": "one"})
+            replay = await client.post(
+                project_path(auth, "/runs"), headers=headers, json={"input": "one"}
+            )
             rejected = await client.post(
-                "/v1/runs",
+                project_path(auth, "/runs"),
                 headers=auth | {"Idempotency-Key": "redis-second"},
                 json={"input": "two"},
             )

@@ -46,7 +46,13 @@ async def create_test_workspace(
             workos_org_id=f"org_{uuid4().hex}",
             created_by_user_id=workos_user_id,
         )
-        project = Project(id=project_id, tenant_id=tenant_id, name="Default")
+        project = Project(
+            id=project_id,
+            tenant_id=tenant_id,
+            name="Default",
+            submission_rate_limit=app.state.settings.submission_rate_limit,
+            submission_rate_window_s=app.state.settings.submission_rate_window_s,
+        )
         session.add(tenant)
         await session.flush()
         session.add(project)
